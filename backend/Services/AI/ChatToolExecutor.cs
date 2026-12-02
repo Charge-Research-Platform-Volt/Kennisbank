@@ -50,6 +50,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                     scope.ServiceProvider.GetRequiredService<ResourceService>(),
                     scope.ServiceProvider.GetRequiredService<PersonService>(),
                     scope.ServiceProvider.GetRequiredService<OrganisationService>(),
+                    scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     args, context.ConnectionId, cancellationToken),
                 "search_item_content" => await HandleSearchItemContentAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
@@ -379,127 +380,188 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
     private async Task<string> HandleGetItemDetailsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, JsonDocument args, string connectionId, CancellationToken ct = default)
     {
-        if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var guid))
+        if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var id))
             return "Error: invalid or missing ID";
 
         string type = args.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
 
         await hubContext.Clients.Client(connectionId).ChatToolStatus("get_item_details", "Getting details...");
 
-        var sb = new StringBuilder();
+        StringBuilder sb = new();
 
-        if (type == "resource")
+        switch (type)
         {
-            Resource? r = await resourceService.GetByIdAsync(guid, includeRelations: true);
-            if (r == null) return "Error: resource not found";
+            case "resource":
+                ResourceDetailDto? r = await resourceService.GetDetailAsync(id, ct);
+                if (r == null || r.Trashed) return "Error: resource not found";
 
-            sb.AppendLine($"Title: {r.Title}");
-            sb.AppendLine($"Cite as: [SRC:{r.Id}]");
-            if (!string.IsNullOrWhiteSpace(r.Description)) sb.AppendLine($"Description: {r.Description}");
-            if (r.PublicationDate.HasValue) sb.AppendLine($"Published: {r.PublicationDate.Value:yyyy-MM-dd}");
-            if (r.ResourceType != null) sb.AppendLine($"Type: {r.ResourceType.Name}");
-            if (r.Journal != null) sb.AppendLine($"Journal: {r.Journal.Name}");
+                sb.AppendLine($"Title: {r.Title}");
+                sb.AppendLine($"Cite as: [SRC:{r.Id}]");
+                AppendField(sb, "Type", r.TypeName);
+                AppendField(sb, "Published", FormatPublicationDate(r.PublicationDate, r.PublicationDatePrecision));
+                AppendField(sb, "Journal", r.JournalName);
+                AppendField(sb, "Publication code", r.PublicationCode);
+                AppendField(sb, "Language", r.LanguageCode);
+                AppendField(sb, "Source URL", r.SourceUrl);
+                AppendField(sb, "Description", r.Description);
+                AppendField(sb, "Abstract", r.Abstract);
+                AppendField(sb, "Note from the team", r.Note);
+                AppendList(sb, "Authors", r.Authors.Select(a => a.FileType == "organisation" ? $"{a.Name} (organisation)" : a.Name));
+                AppendList(sb, "Organisations", r.Organisations.Select(WithRole));
+                AppendList(sb, "Related persons", r.RelatedPersons.Select(WithRole));
+                AppendList(sb, "Regions", r.Regions.Select(x => x.Name));
+                AppendList(sb, "Tags", r.Tags.Select(x => x.Name));
+                break;
 
-            var authors = r.ResourceAuthorRelations?.Where(x => x.Author != null).Select(x => x.Author!.Name).ToList();
-            if (authors?.Count > 0) sb.AppendLine($"Authors: {string.Join(", ", authors)}");
+            case "person":
+                PersonDetailDto? p = await personService.GetDetailAsync(id, ct);
+                if (p == null || p.Trashed) return "Error: person not found";
 
-            var orgs = r.ResourceOrganisationRelations?.Where(x => x.Organisation != null).Select(x => x.Organisation!.Name).ToList();
-            if (orgs?.Count > 0) sb.AppendLine($"Organisations: {string.Join(", ", orgs)}");
+                sb.AppendLine($"Name: {p.Name}");
+                sb.AppendLine($"Cite as: [SRC:{p.Id}]");
+                AppendList(sb, "Also known as", p.Aliases);
+                AppendField(sb, "Occupation", p.Occupation);
+                AppendField(sb, "Description", p.Description);
+                AppendField(sb, "Email", p.EmailAddress);
+                AppendField(sb, "LinkedIn", p.Linkedin);
+                AppendList(sb, "Organisations", p.RelatedOrganisations.Select(WithRole));
+                sb.AppendLine("Use find_related_items for their resources and connections");
+                break;
 
-            var tags = r.ResourceTagRelations?.Where(x => x.Tag != null).Select(x => x.Tag!.Name).ToList();
-            if (tags?.Count > 0) sb.AppendLine($"Tags: {string.Join(", ", tags)}");
+            case "organisation":
+                OrganisationDetailDto? o = await organisationService.GetDetailAsync(id, ct);
+                if (o == null || o.Trashed) return "Error: organisation not found";
 
-            var persons = r.ResourceRelatedPersonRelations?.Where(x => x.Person != null).Select(x => x.Person!.Name).ToList();
-            if (persons?.Count > 0) sb.AppendLine($"Related persons: {string.Join(", ", persons)}");
+                sb.AppendLine($"Name: {o.Name}");
+                sb.AppendLine($"Cite as: [SRC:{o.Id}]");
+                AppendList(sb, "Also known as", o.Aliases);
+                AppendField(sb, "Website", o.Website);
+                AppendField(sb, "Email", o.EmailAddress);
+                AppendField(sb, "Description", o.Description);
+                AppendList(sb, "Members", o.Persons.Select(WithRole));
+                sb.AppendLine("Use find_related_items for its resources and connections");
+                break;
 
-            var regions = r.ResourceRegionRelations?.Where(x => x.Region != null).Select(x => x.Region!.Name).ToList();
-            if (regions?.Count > 0) sb.AppendLine($"Regions: {string.Join(", ", regions)}");
+            default:
+                return "Error: unknown item type";
         }
-        else if (type == "person")
-        {
-            Person? p = await personService.GetByIdAsync(guid, includeRelations: true);
-            if (p == null) return "Error: person not found";
-
-            sb.AppendLine($"Name: {p.Name}");
-            sb.AppendLine($"Cite as: [SRC:{p.Id}]");
-            if (!string.IsNullOrWhiteSpace(p.Description)) sb.AppendLine($"Description: {p.Description}");
-            if (!string.IsNullOrWhiteSpace(p.Occupation)) sb.AppendLine($"Occupation: {p.Occupation}");
-            if (!string.IsNullOrWhiteSpace(p.EmailAddress)) sb.AppendLine($"Email: {p.EmailAddress}");
-
-            var orgs = p.PersonOrganisationRelations?.Where(x => x.Organisation != null).Select(x => x.Organisation!.Name).ToList();
-            if (orgs?.Count > 0) sb.AppendLine($"Organisations: {string.Join(", ", orgs)}");
-        }
-        else if (type == "organisation")
-        {
-            Organisation? o = await organisationService.GetByIdAsync(guid, includeRelations: true);
-            if (o == null) return "Error: organisation not found";
-
-            sb.AppendLine($"Name: {o.Name}");
-            sb.AppendLine($"Cite as: [SRC:{o.Id}]");
-            if (!string.IsNullOrWhiteSpace(o.Description)) sb.AppendLine($"Description: {o.Description}");
-            if (!string.IsNullOrWhiteSpace(o.Website)) sb.AppendLine($"Website: {o.Website}");
-
-            var members = o.PersonOrganisationRelations?.Where(x => x.Person != null).Select(x => x.Person!.Name).ToList();
-            if (members?.Count > 0) sb.AppendLine($"Members: {string.Join(", ", members)}");
-        }
-        else return "Error: unknown item type";
 
         return sb.ToString();
     }
 
-    private async Task<string> HandleFindRelatedItemsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, JsonDocument args, string connectionId, CancellationToken ct = default)
+    private async Task<string> HandleFindRelatedItemsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, LibraryService libraryService, JsonDocument args, string connectionId, CancellationToken ct = default)
     {
-        if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var guid))
+        if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var id))
             return "Error: invalid or missing ID";
 
         string type = args.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
         await hubContext.Clients.Client(connectionId).ChatToolStatus("find_related_items", "Finding related items...");
 
-        var sb = new StringBuilder();
+        string header;
+        (string Heading, RelationItemDto[] Items)[] groups;
 
-        if (type == "resource")
+        switch (type)
         {
-            Resource? r = await resourceService.GetByIdAsync(guid, includeRelations: true);
-            if (r == null) return "Error: resource not found";
+            case "resource":
+                ResourceDetailDto? r = await resourceService.GetDetailAsync(id, ct);
+                if (r == null || r.Trashed) return "Error: resource not found";
 
-            sb.AppendLine($"Related items for resource: {r.Title}");
-            foreach (var rel in r.ResourceAuthorRelations?.Where(x => x.Author != null) ?? [])
-                sb.AppendLine($"- Author: {rel.Author!.Name} [SRC:{rel.Author.Id}]");
-            foreach (var rel in r.ResourceOrganisationRelations?.Where(x => x.Organisation != null) ?? [])
-                sb.AppendLine($"- Organisation: {rel.Organisation!.Name} [SRC:{rel.Organisation.Id}]");
-            foreach (var rel in r.ResourceRelatedPersonRelations?.Where(x => x.Person != null) ?? [])
-                sb.AppendLine($"- Related person: {rel.Person!.Name} [SRC:{rel.Person.Id}]");
+                header = $"Related items for resource: {r.Title} [SRC:{r.Id}]";
+                groups = [
+                    ("Authors", r.Authors),
+                    ("Organisations", r.Organisations),
+                    ("Persons", r.RelatedPersons)
+                ];
+                break;
+
+            case "person":
+                PersonDetailDto? p = await personService.GetDetailAsync(id, ct);
+                if (p == null || p.Trashed) return "Error: person not found";
+
+                header = $"Related items for person: {p.Name} [SRC:{p.Id}]";
+                groups = [
+                    ("Resources they authored", p.Authored),
+                    ("Other resources they're linked to", p.RelatedResources),
+                    ("Organisations", p.RelatedOrganisations),
+                    ("Related persons", [.. p.SourcePersons, .. p.TargetPersons])
+                ];
+                break;
+
+            case "organisation":
+                OrganisationDetailDto? o = await organisationService.GetDetailAsync(id, ct);
+                if (o == null || o.Trashed) return "Error: organisation not found";
+
+                header = $"Related items for organisation: {o.Name} [SRC:{o.Id}]";
+                groups = [
+                    ("Resources it authored", o.Authored),
+                    ("Other resources it's linked to", o.RelatedResources),
+                    ("Members", o.Persons),
+                    ("Related organisations", [.. o.SourceOrganisations, .. o.TargetOrganisations])
+                ];
+                break;
+
+            default:
+                return "Error: unknown item type";
         }
-        else if (type == "person")
+
+        // The detail queries are shared with the inspector and include trashed items, which the chat must not see
+        HashSet<Guid> live = await libraryService.GetLiveItemIdsAsync(groups.SelectMany(g => g.Items).Select(i => i.Id), ct);
+
+        StringBuilder sb = new();
+        sb.AppendLine(header);
+        bool any = false;
+
+        foreach ((string heading, RelationItemDto[] items) in groups)
         {
-            Person? p = await personService.GetByIdAsync(guid, includeRelations: true);
-            if (p == null) return "Error: person not found";
+            // One line per item: an item linked twice (e.g. as production and as subject) lists both roles
+            List<IGrouping<Guid, RelationItemDto>> shown = [.. items
+                .Where(i => live.Contains(i.Id))
+                .GroupBy(i => i.Id)
+                .OrderBy(g => g.First().Name, StringComparer.OrdinalIgnoreCase)];
+            if (shown.Count == 0) continue;
 
-            sb.AppendLine($"Related items for person: {p.Name}");
-            foreach (var rel in p.PersonOrganisationRelations?.Where(x => x.Organisation != null) ?? [])
-                sb.AppendLine($"- Organisation: {rel.Organisation!.Name} [SRC:{rel.Organisation.Id}]");
+            any = true;
+            sb.AppendLine();
+            sb.AppendLine($"{heading} ({shown.Count})");
 
-            var resources = await resourceService.GetAllAsync(predicate: r => r.ResourceAuthorRelations!.Any(a => a.AuthorId == guid));
-            foreach (var res in resources)
-                sb.AppendLine($"- Resource: {res.Title} [SRC:{res.Id}]");
+            foreach (IGrouping<Guid, RelationItemDto> item in shown)
+            {
+                RelationItemDto first = item.First();
+                string name = first.FileType == "organisation" ? $"{first.Name} (organisation)" : first.Name;
+                string[] roles = [.. item.Select(i => i.Role ?? i.Relation).OfType<string>().Where(s => s.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+                sb.AppendLine(roles.Length > 0 ? $"- {name} ({string.Join(", ", roles)}) [SRC:{item.Key}]" : $"- {name} [SRC:{item.Key}]");
+            }
         }
-        else if (type == "organisation")
-        {
-            Organisation? o = await organisationService.GetByIdAsync(guid, includeRelations: true);
-            if (o == null) return "Error: organisation not found";
 
-            sb.AppendLine($"Related items for organisation: {o.Name}");
-            foreach (var rel in o.PersonOrganisationRelations?.Where(x => x.Person != null) ?? [])
-                sb.AppendLine($"- Member: {rel.Person!.Name} [SRC:{rel.Person.Id}]");
-
-            var resources = await resourceService.GetAllAsync(predicate: r => r.ResourceOrganisationRelations!.Any(a => a.OrganisationId == guid));
-            foreach (var res in resources)
-                sb.AppendLine($"- Resource: {res.Title} [SRC:{res.Id}]");
-        }
-        else return "Error: unknown item type";
-
-        return sb.Length > 0 ? sb.ToString() : "No related items found";
+        if (!any) sb.AppendLine("No related items found");
+        return sb.ToString();
     }
+
+    private static void AppendField(StringBuilder sb, string label, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value)) sb.AppendLine($"{label}: {value}");
+    }
+
+    private static void AppendList(StringBuilder sb, string label, IEnumerable<string> values)
+    {
+        string[] list = [.. values.Where(v => !string.IsNullOrWhiteSpace(v))];
+        if (list.Length > 0) sb.AppendLine($"{label}: {string.Join(", ", list)}");
+    }
+
+    private static string WithRole(RelationItemDto item)
+        => string.IsNullOrWhiteSpace(item.Role) ? item.Name : $"{item.Name} ({item.Role})";
+
+    internal static string? FormatPublicationDate(DateTime? date, PublicationDatePrecision? precision) => date switch
+    {
+        null => null,
+        DateTime d => precision switch
+        {
+            PublicationDatePrecision.Year => d.ToString("yyyy"),
+            PublicationDatePrecision.Month => d.ToString("yyyy-MM"),
+            _ => d.ToString("yyyy-MM-dd")
+        }
+    };
 
     private async Task<string> HandleSearchAttachmentContentAsync(ChatService chatService, JsonDocument args, Guid chatId, string connectionId, CancellationToken ct)
     {

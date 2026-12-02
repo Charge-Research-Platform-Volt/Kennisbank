@@ -141,6 +141,15 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
     public async Task<bool> ItemExistsAsync(Guid id)
         => await db.LibraryItems.AnyAsync(i => i.Id == id);
 
+    /// <summary>The IDs among these that are live library items. Trashed resources, persons and organisations are left out, like everywhere else in the library</summary>
+    public async Task<HashSet<Guid>> GetLiveItemIdsAsync(IEnumerable<Guid> ids, CancellationToken ct = default)
+    {
+        Guid[] distinct = [.. ids.Distinct()];
+        if (distinct.Length == 0) return [];
+
+        return [.. await db.LibraryItems.Where(i => distinct.Contains(i.Id)).Select(i => i.Id).ToListAsync(ct)];
+    }
+
     public async Task<TrashItem[]> GetTrashItemsAsync()
         => await db.TrashItems.OrderByDescending(x => x.TrashDate).ToArrayAsync();
 

@@ -107,7 +107,7 @@ public class PersonService(DatabaseContext db, LibrarySearchIndexService library
         return await GetPageAsync(page, pageSize, predicate);
     }
 
-    public async Task<PersonDetailDto?> GetDetailAsync(Guid id)
+    public async Task<PersonDetailDto?> GetDetailAsync(Guid id, CancellationToken ct = default)
         => await db.Persons
             .Where(p => p.Id == id)
             .Select(p => new PersonDetailDto
@@ -138,7 +138,7 @@ public class PersonService(DatabaseContext db, LibrarySearchIndexService library
                 RelatedOrganisations = p.PersonOrganisationRelations!
                     .Select(r => new RelationItemDto { Id = r.OrganisationId, Name = r.Organisation!.Name, Role = r.Role })
                     .ToArray()
-            }).FirstOrDefaultAsync();
+            }).FirstOrDefaultAsync(ct);
 
     #endregion
 

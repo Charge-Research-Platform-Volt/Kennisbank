@@ -107,7 +107,7 @@ public class OrganisationService(DatabaseContext db, LibrarySearchIndexService l
         return await GetPageAsync(page, pageSize, predicate);
     }
 
-    public async Task<OrganisationDetailDto?> GetDetailAsync(Guid id)
+    public async Task<OrganisationDetailDto?> GetDetailAsync(Guid id, CancellationToken ct = default)
         => await db.Organisations
             .Where(o => o.Id == id)
             .Select(o => new OrganisationDetailDto
@@ -164,7 +164,7 @@ public class OrganisationService(DatabaseContext db, LibrarySearchIndexService l
                     })
                     .ToArray()
             })
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(ct);
 
     #endregion
 

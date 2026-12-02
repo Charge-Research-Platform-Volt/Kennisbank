@@ -21,7 +21,7 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction GetItemDetails = new(
         "get_item_details",
-        "Get full details of a specific library item by ID, including authors, tags, organisations, related persons, and description",
+        "Get the full record of one library item by ID. For a resource: type, publication date, journal, publication code, language, source URL, description, abstract, a note from the team, authors, organisations and persons with their role, regions and tags. For a person: aliases, occupation, description, contact details and organisations. For an organisation: aliases, website, description and members.",
         new
         {
             type = "object",
@@ -37,7 +37,7 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction FindRelatedItems = new(
         "find_related_items",
-        "Find items connected to a given library item — e.g. all resources by a person, all persons in an organisation, all organisations linked to a resource",
+        "List everything linked to one library item, grouped by kind. For a person or organisation: the resources it authored, other resources it's linked to, and related persons, organisations or members. For a resource: its authors, organisations and persons. Roles in brackets: \"production\" means it helped produce the resource (e.g. publisher, funder, commissioner, contributor), \"subject\" means the resource is about it or discusses it. Other bracketed text describes the relationship as recorded in the library.",
         new
         {
             type = "object",

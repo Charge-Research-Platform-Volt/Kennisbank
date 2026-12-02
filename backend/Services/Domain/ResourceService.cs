@@ -119,7 +119,7 @@ public class ResourceService(DatabaseContext db, TagService tagService, PersonSe
     public async Task<string?> GetFileTypeAsync(Guid id)
         => await db.Resources.Where(r => r.Id == id).Select(r => r.FileType).FirstOrDefaultAsync();
 
-    public async Task<ResourceDetailDto?> GetDetailAsync(Guid id)
+    public async Task<ResourceDetailDto?> GetDetailAsync(Guid id, CancellationToken ct = default)
         => await db.Resources
             .Where(r => r.Id == id)
             .Select(r => new ResourceDetailDto
@@ -163,7 +163,7 @@ public class ResourceService(DatabaseContext db, TagService tagService, PersonSe
                     .Select(t => new RelationItemDto { Id = t.TagId, Name = t.Tag!.Name })
                     .ToArray(),
             })
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(ct);
 
     #endregion
 
