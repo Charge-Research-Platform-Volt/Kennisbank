@@ -71,7 +71,7 @@
 			<Sidebar />
 
 			<!-- Page content -->
-			<div class="flex flex-1 flex-col">
+			<div class="flex min-w-0 flex-1 flex-col">
 				<!-- Mistral status banner -->
 				{#if mistralStatusState.current.status === 'down' && !mistralDegradedDismissed}
 					<div
@@ -80,7 +80,8 @@
 						<TriangleAlert size={14} class="shrink-0" />
 						<span>
 							Mistral's AI service currently appears to be having trouble. Chat and document
-							processing may be affected, but some requests might still go through. This is not a bug on our end. Check
+							processing may be affected, but some requests might still go through. This is not a
+							bug on our end. Check
 							<a
 								href="https://status.mistral.ai"
 								target="_blank"
