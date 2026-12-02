@@ -22,7 +22,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
     // No client can ever join with this id, so SignalR status and reasoning events of an eval turn go nowhere
     private const string EvalConnectionId = "chat-eval";
 
-    private static string BuildSystemPrompt(bool inProject)
+    private static string BuildSystemPrompt(bool inProject, bool includeLibrary)
     {
         string scope = inProject ? "this project" : "the library";
         string scopeAdverb = inProject ? "this project's content" : "the library";
@@ -31,6 +31,11 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
             ? "- This project also has its own documents (project plans, minutes, draft reports, evaluations, ...), separate from its library items. Use list_project_documents for questions about which documents exist or which is most recent, search_project_documents to find what they say, and read_project_document to read a short one in full. For questions about the project itself (its plans, decisions, progress), search the project documents as well as the library."
             : "";
         string documentCitation = inProject ? "- Cite project documents inline using ONLY the exact marker: [DOC:uuid]" : "";
+
+        string projectScope = !inProject ? ""
+            : includeLibrary
+                ? "- Library search is switched on for this chat: search_library and browse_library first list this project's items, then a few matches ELSEWHERE IN THE LIBRARY that aren't part of the project. Answer from this project's items first. Add an item from elsewhere only when it contributes something relevant that the project's items don't cover, not just because it showed up. When you use one, say that it isn't part of this project yet and that it can be added from the Sources list below your answer. find_related_items, find_similar_resources and get_item_details mark resources outside the project with \"(not in this project)\"."
+                : "- This chat only reaches this project: its resources and documents, plus the persons and organisations linked to those resources. Answer from these. If they don't cover the question, say so, and mention that the user can switch on Library in the chat input to search the whole library as well.";
 
         return $"""
         You are a research assistant for a personal {(inProject ? "project" : "library")}. Your primary purpose is to help users explore, connect, and reason about content they have collected.
@@ -47,13 +52,14 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         - Chain tools when needed: search → get_item_details → find_related_items to build a complete picture.
         - Tool results sometimes reference other items by UUID outside of "Cite as:" lines (e.g. "- Author: Name [SRC:uuid]" in find_related_items output). The UUID inside those brackets is also a valid id for a follow-up get_item_details or find_related_items call — extract just the UUID characters for the tool call's id argument (no brackets there, it's a JSON parameter, not text shown to the user). Only chase this when the user's question actually needs that specific item's details, not by default for every reference you see. This never changes how you cite: in your own answer text a UUID must always still appear as the full [SRC:uuid] or [ATTACH:uuid] form, never bare.
         - If a search returns no relevant results, try again with a broader or differently-worded query before giving up — but if two or three attempts still find nothing useful, stop searching rather than repeating similar queries. If a search already returned useful content, don't keep narrowing the query chasing more specific angles the user didn't ask for — use what you found.
-        - search_library returns the most relevant passages of each hit, quoted verbatim from the source. If a hit looks relevant but you need more of it, use search_item_content on that item's id with a focused query to get more passages — most useful for resources. Hits listsed under "More matches" have no passages shown yet: use search_item_content to read them before relying on them. A passage can start with its location, like (pp. 12-13, section "Results"): mention the page when quoting or citing a specific passage.
-        - Use browse_library instead of search_library when the user asks for items matching specific facets (tags, regions, resource types, journals, publication date range) rather than a topic — e.g. "what do I have tagged X" or "resources from 2024". It takes facet names directly, not IDs.
+        - search_library returns the most relevant passages of each hit, quoted verbatim from the source. If a hit looks relevant but you need more of it, use search_item_content on that item's id with a focused query to get more passages — most useful for resources. Hits listed under "More matches" have no passages shown yet: use search_item_content to read them before relying on them. A passage can start with its location, like (pp. 12-13, section "Results"): mention the page when quoting or citing a specific passage.
+        - Use browse_library instead of search_library when the user asks for items matching specific facets (regions, resource types, journals, publication date range) rather than a topic — e.g. "reports from 2024" or "what do we have from the Netherlands". It takes facet names directly, not IDs.
         - Use find_similar_resources to broaden coverage of a subject once you've found one relevant resource — it surfaces content-similar resources a text search might miss, useful both when the user explicitly asks for "more like this" and whenever you want a fuller picture of a topic than search_library alone found. Distinct from find_related_items, which follows explicit tags/authors/organisations rather than content similarity.
         - You can call multiple tools in a single turn when you have several distinct angles to cover — e.g. multiple search_library calls with different queries, or search_item_content on several items at once — instead of spreading them one at a time across turns.
         - The list of files attached to this chat (if any) is always provided as a separate system message — use search_attachment_content with the attachment's id to look up relevant sections.
         - Attachments and {scope} search are complementary, not alternatives — even when an attached file directly and thoroughly answers the question, still call search_library for the same topic, since {scope} may hold separate relevant resources, people, or organisations the attachment doesn't cover.
         {documentTools}
+        {projectScope}
 
         You can:
         - Answer questions grounded in {scope} sources
@@ -157,7 +163,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         }
     }
 
-    public async IAsyncEnumerable<string> StreamResponseAsync(string userId, string connectionId, string message, string chatId, bool isOwner, List<string>? attachmentIds, [EnumeratorCancellation] CancellationToken cancellationToken)
+    public async IAsyncEnumerable<string> StreamResponseAsync(string userId, string connectionId, string message, string chatId, bool isOwner, bool includeLibrary, List<string>? attachmentIds, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         logger.Information("Streaming AI response for {UserIdentifier}", userId);
 
@@ -194,7 +200,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
 
         var response = new StringBuilder();
         ChatTurnStats stats = new();
-        ChatToolContext toolContext = new(chat.Id, userId, isOwner, chat.ProjectId, connectionId);
+        ChatToolContext toolContext = new(chat.Id, userId, isOwner, chat.ProjectId, connectionId, includeLibrary);
         var stream = StreamAgenticResponse(connectionId, chatId, message, messageContent, attachmentNote, chatHistory, toolContext, stats, null, cancellationToken);
         await using var enumerator = stream.GetAsyncEnumerator(cancellationToken);
         bool hasNext = true;
@@ -270,7 +276,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
     {
         Stopwatch turnStopwatch = Stopwatch.StartNew();
         bool inProject = toolContext.ProjectId != null;
-        List<object> messages = [new { role = "system", content = BuildSystemPrompt(inProject) }];
+        List<object> messages = [new { role = "system", content = BuildSystemPrompt(inProject, toolContext.IncludeLibrary) }];
         MistralFunction[] tools = ChatToolDefinitions.ForScope(inProject);
 
         List<MessageAttachments> allAttachments = await chatService.GetAttachmentsForChatAsync(Guid.Parse(chatId), activeOnly: true);

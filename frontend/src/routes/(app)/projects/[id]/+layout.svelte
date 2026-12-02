@@ -17,6 +17,7 @@
 	}
 
 	setContext('toggleChat', toggleChat);
+	setContext('refreshProject', () => insp.onAfterSave());
 
 	let prevBothOpen = false;
 	$effect(() => {

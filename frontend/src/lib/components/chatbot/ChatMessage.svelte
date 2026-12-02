@@ -7,6 +7,7 @@
 		sourceHref,
 		type ResolvedSource
 	} from '#lib/chat/render.js';
+	import { Plus } from '@lucide/svelte';
 
 	const maxAuthorsShown = 3;
 
@@ -21,11 +22,16 @@
 	let {
 		content,
 		resolvedSources,
-		render
+		render,
+		onAddToProject,
+		addedToProject
 	}: {
 		content: string;
 		resolvedSources?: Map<string, ResolvedSource>;
 		render: (content: string, resolvedSources?: Map<string, ResolvedSource>) => string;
+		/** Only in a project chat: offers to add a cited library item that isn't in the project */
+		onAddToProject?: (source: ResolvedSource) => void;
+		addedToProject?: ReadonlySet<string>;
 	} = $props();
 
 	const segments = $derived(parseSegments(content));
@@ -109,10 +115,10 @@
 				{#if resolvedSources.has(uuid)}
 					{@const src = resolvedSources.get(uuid)!}
 					{@const href = sourceHref(src)}
-					<li>
+					<li class="flex min-w-0 items-baseline gap-2">
 						<a
 							{href}
-							class="chat-cite-source"
+							class="chat-cite-source min-w-0"
 							title={src.name}
 							target={opensInPlace(href) ? undefined : '_blank'}
 							rel="noopener noreferrer"
@@ -126,6 +132,18 @@
 								<span class="chat-cite-source-tag">Document</span>
 							{/if}
 						</a>
+
+						{#if onAddToProject && src.inProject === false && !addedToProject?.has(uuid)}
+							<button
+								type="button"
+								class="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-[0.75rem] text-muted-foreground transition-colors hover:text-foreground"
+								title="This item isn't in the project yet"
+								onclick={() => onAddToProject(src)}
+							>
+								<Plus size={12} />
+								Add to project
+							</button>
+						{/if}
 					</li>
 				{:else}
 					<!-- Deleted, or no longer accessible: the API can't tell which, and says nothing else on purpose -->

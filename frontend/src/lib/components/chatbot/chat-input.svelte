@@ -9,7 +9,8 @@
 </script>
 
 <script lang="ts">
-	import { ArrowUp, CircleX, Paperclip, Trash, X } from '@lucide/svelte';
+	import { ArrowUp, CircleX, LibraryBig, Paperclip, Trash, X } from '@lucide/svelte';
+	import { Toggle } from '#lib/components/ui/toggle/index.js';
 	import { api } from '#lib/api.js';
 	import { uploadFile } from '#lib/upload.js';
 	import * as Popover from '#lib/components/ui/popover/index.js';
@@ -20,7 +21,9 @@
 		onStop,
 		loading = false,
 		activeAttachments = [],
-		onRemoveAttachment
+		onRemoveAttachment,
+		showLibraryToggle = false,
+		includeLibrary = $bindable(false)
 	}: {
 		chatId?: string | null;
 		onSend: (message: string, attachments: PendingAttachment[]) => void;
@@ -28,6 +31,9 @@
 		loading?: boolean;
 		activeAttachments?: { id: string; name: string }[];
 		onRemoveAttachment?: (id: string) => void;
+		/** Project chats only: lets the user include the whole library, not just the project */
+		showLibraryToggle?: boolean;
+		includeLibrary?: boolean;
 	} = $props();
 
 	let attachmentsOpen = $state(false);
@@ -142,6 +148,21 @@
 				<Paperclip size={16} />
 			</button>
 			<input bind:this={fileInput} type="file" class="hidden" onchange={handleFileSelect} />
+
+			{#if showLibraryToggle}
+				<Toggle
+					bind:pressed={includeLibrary}
+					size="sm"
+					class="h-7 min-w-0 gap-1 px-2 text-xs text-muted-foreground data-[state=on]:bg-primary/15 data-[state=on]:text-primary"
+					title={includeLibrary
+						? 'Also searching the whole library'
+						: 'Only searching this project. Click to also search the library'}
+					aria-label="Also search the whole library"
+				>
+					<LibraryBig size={14} />
+					Library
+				</Toggle>
+			{/if}
 		</div>
 
 		<div class="flex items-center gap-2">

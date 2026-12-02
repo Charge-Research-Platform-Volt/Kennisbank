@@ -4,7 +4,7 @@ public static class ChatToolDefinitions
 {
     public static readonly MistralFunction Search = new(
         "search_library",
-        "Search the personal library for resources, people, or organisations",
+        "Search the library for resources, people, or organisations. Returns the most relevant passages of each hit, verbatim. In a project chat with library search switched on, the results come in two sections: this project's items, then a few matches elsewhere in the library that aren't in the project.",
         new
         {
             type = "object",
@@ -70,14 +70,12 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction BrowseLibrary = new(
         "browse_library",
-        "Browse resources using structured filters — tags, regions, resource types, journals, publication date range — instead of semantic text search. Use this when the user asks for items matching specific facets (e.g. \"what do I have tagged X from 2024?\") rather than a topical question. Facet values are names, not IDs — they are resolved automatically; unresolved names are reported back. Only matches resources, not people or organisations.",
+        "Browse resources using structured filters — regions, resource types, journals, publication date range — instead of semantic text search. Use this when the user asks for items matching specific facets (e.g. \"reports from 2024\", \"what do we have from the Netherlands?\") rather than a topical question. Facet values are names, not IDs — they are resolved automatically; unresolved names are reported back. Results are newest first. Only matches resources, not people or organisations. In a project chat with library search switched on, the results come in two sections, like search_library.",
         new
         {
             type = "object",
             properties = new
             {
-                tagNames = new { type = "array", items = new { type = "string" }, description = "Filter by tag names" },
-                tagFilterMode = new { type = "string", @enum = new[] { "any", "all" }, description = "Match any or all of tagNames (default any)" },
                 regionNames = new { type = "array", items = new { type = "string" }, description = "Filter by region names" },
                 resourceTypeNames = new { type = "array", items = new { type = "string" }, description = "Filter by resource type names" },
                 journalNames = new { type = "array", items = new { type = "string" }, description = "Filter by journal names" },

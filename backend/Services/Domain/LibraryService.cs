@@ -10,9 +10,9 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
 {
     private readonly Serilog.ILogger logger = Serilog.Log.ForContext<LibraryService>();
 
-    public async Task<List<LibraryItemWithChunks>> SearchContentAsync(string query, int limit, Guid[]? idsFilter = null, string? typeFilter = null, Guid[]? excludeIds = null, int chunksPerParent = 3, bool crop = true)
+    public async Task<List<LibraryItemWithChunks>> SearchContentAsync(string query, int limit, Guid[]? idsFilter = null, string? typeFilter = null, Guid[]? excludeIds = null, int chunksPerParent = 3, bool crop = true, float[]? queryEmbedding = null)
     {
-        float[] queryEmbedding = await embeddingService.GenerateEmbedding(query);
+        queryEmbedding ??= await embeddingService.GenerateEmbedding(query);
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         List<ChunkSearchResult> chunkResults = await chunkSearchIndexService.SearchAsync(query, queryEmbedding, limit, idsFilter, typeFilter, excludeIds, chunksPerParent, crop);
@@ -37,27 +37,7 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
 
     public async Task<LibraryResult> GetLibraryAsync(LibraryRequest request)
     {
-        DateTime? minDate = null;
-        DateTime? maxDate = null;
-
-        if (!string.IsNullOrEmpty(request.FilterOptions?.PubdateMin) && DateTime.TryParse(request.FilterOptions.PubdateMin, out var parsedMin))
-            minDate = DateTime.SpecifyKind(parsedMin, DateTimeKind.Utc);
-
-        if (!string.IsNullOrEmpty(request.FilterOptions?.PubdateMax) && DateTime.TryParse(request.FilterOptions.PubdateMax, out var parsedMax))
-            maxDate = DateTime.SpecifyKind(parsedMax, DateTimeKind.Utc);
-
-        Dictionary<string, object?> filters = new()
-        {
-            { "type", request.FilterOptions?.TypeFilter },
-            { "pubdate_min", minDate },
-            { "pubdate_max", maxDate },
-            { "tag_ids", ParseGuids(request.FilterOptions?.TagFilter) },
-            { "tag_filter_mode", request.FilterOptions?.TagFilterMode },
-            { "region_ids", ParseGuids(request.FilterOptions?.RegionFilter) },
-            { "region_filter_mode", request.FilterOptions?.RegionFilterMode },
-            { "resource_type_ids", ParseGuids(request.FilterOptions?.ResourceTypeFilter) },
-            { "journal_ids", ParseGuids(request.FilterOptions?.JournalFilter) },
-        };
+        Dictionary<string, object?> filters = BuildFilters(request.FilterOptions);
 
         // Start embedding to run concurrently with library search
         Task<float[]>? embeddingTask = string.IsNullOrWhiteSpace(request.Search) ? null : embeddingService.GenerateEmbedding(request.Search);
@@ -174,6 +154,54 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
             query = query.Where(x => x.Type != "resource" || (x.JournalId != null && journalIds.Contains(x.JournalId.Value)));
 
         return query;
+    }
+
+    /// <summary>
+    /// Resources matching the filters for the chat: newest publication first, undated last. Unlike GetLibraryAsync it
+    /// limits to or excludes a set of items before taking the first ones, so a project's items can't fall outside the page
+    /// </summary>
+    public async Task<(LibraryItem[] Items, int TotalCount)> BrowseAsync(LibraryFilterOptions filterOptions, int limit, Guid[]? onlyIds = null, Guid[]? excludeIds = null, CancellationToken ct = default)
+    {
+        IQueryable<LibraryItem> query = ApplyFilters(db.LibraryItems, BuildFilters(filterOptions));
+
+        // An empty onlyIds matches nothing, never everything
+        if (onlyIds != null) query = query.Where(x => onlyIds.Contains(x.Id));
+        if (excludeIds?.Length > 0) query = query.Where(x => !excludeIds.Contains(x.Id));
+
+        int totalCount = await query.CountAsync(ct);
+        LibraryItem[] items = await query
+            .OrderBy(x => x.PublicationDate == null)
+            .ThenByDescending(x => x.PublicationDate)
+            .ThenBy(x => x.Name)
+            .Take(limit)
+            .ToArrayAsync(ct);
+
+        return (items, totalCount);
+    }
+
+    private static Dictionary<string, object?> BuildFilters(LibraryFilterOptions? options)
+    {
+        DateTime? minDate = null;
+        DateTime? maxDate = null;
+
+        if (!string.IsNullOrEmpty(options?.PubdateMin) && DateTime.TryParse(options.PubdateMin, out var parsedMin))
+            minDate = DateTime.SpecifyKind(parsedMin, DateTimeKind.Utc);
+
+        if (!string.IsNullOrEmpty(options?.PubdateMax) && DateTime.TryParse(options.PubdateMax, out var parsedMax))
+            maxDate = DateTime.SpecifyKind(parsedMax, DateTimeKind.Utc);
+
+        return new()
+        {
+            { "type", options?.TypeFilter },
+            { "pubdate_min", minDate },
+            { "pubdate_max", maxDate },
+            { "tag_ids", ParseGuids(options?.TagFilter) },
+            { "tag_filter_mode", options?.TagFilterMode },
+            { "region_ids", ParseGuids(options?.RegionFilter) },
+            { "region_filter_mode", options?.RegionFilterMode },
+            { "resource_type_ids", ParseGuids(options?.ResourceTypeFilter) },
+            { "journal_ids", ParseGuids(options?.JournalFilter) },
+        };
     }
 
     private IQueryable<LibraryItem> ApplyRelationFilter(IQueryable<LibraryItem> query, Dictionary<string, object?> filters, string idsKey, string modeKey, string relationType)

@@ -11,7 +11,7 @@ namespace KnowledgeBank.Controllers;
 
 [Route("library")]
 [Authorize]
-public class LibraryController(LibraryService libraryService, UsageMetrics usageMetrics) : AppControllerBase
+public class LibraryController(LibraryService libraryService, UsageMetrics usageMetrics, ProjectService projectService) : AppControllerBase
 {
     [HttpPost]
     [SwaggerOperation(Summary = "Browse or search the library with filters and pagination")]
@@ -52,15 +52,16 @@ public class LibraryController(LibraryService libraryService, UsageMetrics usage
     }
 
     [HttpPost("items")]
-    [SwaggerOperation(Summary = "Get library items by IDs")]
+    [SwaggerOperation(Summary = "Get library items by IDs", Description = "With includeAuthors and a projectId, each item also says whether it's in that project or one of its folders")]
     [SwaggerResponse(200, "Library items")]
-    public async Task<IActionResult> GetItemsByIds([FromBody] Guid[] ids, [FromQuery] bool includeAuthors = false)
+    public async Task<IActionResult> GetItemsByIds([FromBody] Guid[] ids, [FromQuery] bool includeAuthors = false, [FromQuery] Guid? projectId = null)
     {
         LibraryItem[] items = await libraryService.GetLibraryItemsByIdsAsync(ids);
         if (!includeAuthors) return Ok(items);
 
         Guid[] resourceIds = [.. items.Where(i => i.Type == "resource").Select(i => i.Id)];
         Dictionary<Guid, List<RelationItemDto>> authorsByResource = await libraryService.GetAuthorNamesForResourcesAsync(resourceIds);
+        HashSet<Guid>? projectItems = projectId is Guid pid ? new HashSet<Guid>(await projectService.GetTreeItemIdsAsync(pid)) : null;
 
         var result = items.Select(i => new
         {
@@ -73,7 +74,8 @@ public class LibraryController(LibraryService libraryService, UsageMetrics usage
             i.FileType,
             i.SourceUrl,
             i.CreatedOn,
-            Authors = authorsByResource.TryGetValue(i.Id, out List<RelationItemDto>? authors) ? authors : null
+            Authors = authorsByResource.TryGetValue(i.Id, out List<RelationItemDto>? authors) ? authors : null,
+            InProject = projectItems?.Contains(i.Id)
         });
 
         return Ok(result);

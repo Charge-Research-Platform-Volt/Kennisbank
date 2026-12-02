@@ -13,20 +13,26 @@
 	import type { ISubscription } from '@microsoft/signalr';
 	import { onHubEvent, type HubConnectionContext } from '#lib/state/hub-connection.svelte.js';
 	import ChatInput from '#lib/components/chatbot/chat-input.svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import ChatMessage from '#lib/components/chatbot/ChatMessage.svelte';
 	import { ArrowDown } from '@lucide/svelte';
 	import type { PendingAttachment } from '#lib/components/chatbot/chat-input.svelte';
 	import { projectDocuments } from '#lib/project-documents.js';
+	import AddToProjectDialog from '#lib/components/ui/add-to-project-dialog.svelte';
 
 	let {
 		chatId,
 		initialMessage = null,
-		initialAttachmentIds = []
+		initialAttachmentIds = [],
+		projectId,
+		includeLibrary = $bindable(false)
 	}: {
 		chatId: string;
 		initialMessage?: string | null;
 		initialAttachmentIds?: string[];
+		projectId?: string;
+		/** Project chats: also search the library outside the project, for every message while it's on */
+		includeLibrary?: boolean;
 	} = $props();
 
 	type Message = {
@@ -39,6 +45,7 @@
 	};
 
 	const hub = getContext<HubConnectionContext>('hubConnection');
+	const cacheKey = (id: string) => (projectId ? `${projectId}:${id}` : id);
 
 	let messages = $state<Message[]>([]);
 	let hasMoreMessages = $state(true);
@@ -181,22 +188,42 @@
 	}
 
 	async function resolveLibraryItems(ids: string[]): Promise<SvelteMap<string, ResolvedSource>> {
-		const uncached = ids.filter((id) => !libraryItemCache.has(id));
+		const uncached = ids.filter((id) => !libraryItemCache.has(cacheKey(id)));
 		if (uncached.length > 0) {
+			const inProject = projectId ? `&projectId=${projectId}` : '';
 			const items = await api.post<ResolvedSource[]>(
-				`/api/library/items?includeAuthors=true`,
+				`/api/library/items?includeAuthors=true${inProject}`,
 				uncached
 			);
-			(items ?? []).forEach((item) => libraryItemCache.set(item.id, item));
+			(items ?? []).forEach((item) => libraryItemCache.set(cacheKey(item.id), item));
 		}
 
 		const map = new SvelteMap<string, ResolvedSource>();
 		ids.forEach((id) => {
-			const item = libraryItemCache.get(id);
+			const item = libraryItemCache.get(cacheKey(id));
 			if (item) map.set(id, item);
 		});
 
 		return map;
+	}
+
+	const refreshProject = getContext<(() => void) | undefined>('refreshProject');
+	const addedToProject = new SvelteSet<string>();
+	// Derived, so the dialog gets the same object every render and its effect doesn't reset the folder step
+	const projectTarget = $derived(projectId ? { id: projectId, title: 'this project' } : undefined);
+	let addTarget = $state<ResolvedSource | null>(null);
+	let addDialogOpen = $state(false);
+
+	function openAddToProject(source: ResolvedSource) {
+		addTarget = source;
+		addDialogOpen = true;
+	}
+
+	function onAddedToProject(itemId: string) {
+		addedToProject.add(itemId);
+		const cached = libraryItemCache.get(cacheKey(itemId));
+		if (cached) libraryItemCache.set(cacheKey(itemId), { ...cached, inProject: true });
+		refreshProject?.();
 	}
 
 	// Per chat view, unlike the library cache: access to a document can change, so reopening a chat looks again
@@ -348,7 +375,7 @@
 		tick().then(() => setTimeout(scrollToLastUserMessage, 100));
 
 		subscription = hub.connection
-			.stream('StreamChatResponse', message, chatId, attachmentIds)
+			.stream('StreamChatResponse', message, chatId, attachmentIds, includeLibrary)
 			.subscribe({
 				next: (chunk) => {
 					messages = messages.map((m) =>
@@ -540,7 +567,13 @@
 								data-role="assistant"
 								class="prose prose-sm max-w-none text-sm"
 							>
-								<ChatMessage content={msg.content} resolvedSources={msg.resolvedSources} {render} />
+								<ChatMessage
+									content={msg.content}
+									resolvedSources={msg.resolvedSources}
+									{render}
+									onAddToProject={projectId ? openAddToProject : undefined}
+									{addedToProject}
+								/>
 							</div>
 						{/if}
 					</div>
@@ -570,6 +603,8 @@
 				{chatId}
 				{loading}
 				{activeAttachments}
+				showLibraryToggle={!!projectId}
+				bind:includeLibrary
 				onRemoveAttachment={removeAttachment}
 				onSend={handleSend}
 				onStop={stop}
@@ -580,6 +615,15 @@
 		</div>
 	</div>
 </div>
+
+{#if projectTarget}
+	<AddToProjectDialog
+		bind:open={addDialogOpen}
+		item={addTarget}
+		project={projectTarget}
+		onadded={onAddedToProject}
+	/>
+{/if}
 
 <style>
 	:global(.chat-cite-num) {

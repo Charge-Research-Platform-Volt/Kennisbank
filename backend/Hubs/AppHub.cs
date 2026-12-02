@@ -33,7 +33,7 @@ public class AppHub(ChatOrchestrationService chatOrchestrationService, PresenceT
         return await chatOrchestrationService.CreateChatAsync(Context.UserIdentifier!, Context.ConnectionId, message, projectId);
     }
 
-    public async IAsyncEnumerable<string> StreamChatResponse(string message, string chatId, List<string>? attachmentIds, [EnumeratorCancellation] CancellationToken cancellationToken) 
+    public async IAsyncEnumerable<string> StreamChatResponse(string message, string chatId, List<string>? attachmentIds, bool includeLibrary, [EnumeratorCancellation] CancellationToken cancellationToken) 
     {
         presenceTracker.Touch(Context.UserIdentifier!);
         bool isOwner = (await authorizationService.AuthorizeAsync(Context.User!, "RequireOwner")).Succeeded;
@@ -41,7 +41,7 @@ public class AppHub(ChatOrchestrationService chatOrchestrationService, PresenceT
         
         try
         {
-            await foreach (string chunk in chatOrchestrationService.StreamResponseAsync(Context.UserIdentifier!, Context.ConnectionId, message, chatId, isOwner, attachmentIds, cancellationToken))
+            await foreach (string chunk in chatOrchestrationService.StreamResponseAsync(Context.UserIdentifier!, Context.ConnectionId, message, chatId, isOwner, includeLibrary, attachmentIds, cancellationToken))
                 yield return chunk;
         }
         finally

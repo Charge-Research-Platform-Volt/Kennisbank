@@ -19,6 +19,7 @@
 
 	let history = $state<ChatSummary[]>([]);
 	let historyOpen = $state(false);
+	let includeLibrary = $state(false);
 
 	$effect(() => {
 		void historyVersion;
@@ -52,6 +53,7 @@
 	function newChat() {
 		chatId = null;
 		pendingMessage = null;
+		includeLibrary = false;
 	}
 </script>
 
@@ -83,6 +85,7 @@
 										chatId = chatItem.id;
 										pendingMessage = null;
 										historyOpen = false;
+										includeLibrary = false;
 									}}
 									class="w-full cursor-pointer truncate rounded px-2 py-1.5 text-left text-sm hover:bg-accent"
 								>
@@ -123,7 +126,7 @@
 	<!-- Content -->
 	{#if chatId}
 		<div class="min-h-0 flex-1 overflow-hidden">
-			<ChatView {chatId} initialMessage={pendingMessage} />
+			<ChatView {chatId} {projectId} bind:includeLibrary initialMessage={pendingMessage} />
 		</div>
 	{:else}
 		<div class="flex flex-1 flex-col items-center justify-center gap-3 px-4">
@@ -138,18 +141,13 @@
 				>
 					<Info size={13} class="shrink-0" />
 					<span>
-						Only searches this project's items. For library-wide search, use the <a
-							href="/chatbot"
-							class="text-foreground underline underline-offset-2 hover:opacity-70"
-						>
-							ChatBot
-						</a>.
+						Answers from this project's items. Switch on Library to also search the whole library.
 					</span>
 				</div>
 			</div>
 		</div>
 		<div class="shrink-0 px-4 pb-4">
-			<ChatInput loading={creating} onSend={startChat} onStop={() => {}} />
+			<ChatInput loading={creating} onSend={startChat} onStop={() => {}} showLibraryToggle bind:includeLibrary />
 			<p class="mt-2 text-center text-xs text-muted-foreground">
 				AI can make mistakes. Verify important information.
 			</p>

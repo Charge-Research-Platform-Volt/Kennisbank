@@ -14,6 +14,8 @@ export type ResolvedSource = {
 	authors?: AuthorRef[] | null;
 	/** A project document's root project, which the viewer URL needs */
 	projectId?: string;
+	/** Whether a library item is in the chat's project; only set in a project chat */
+	inProject?: boolean | null;
 };
 
 export type Segment = { type: 'text' | 'ai'; content: string };

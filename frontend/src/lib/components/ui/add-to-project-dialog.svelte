@@ -7,7 +7,18 @@
 	import * as Command from '#lib/components/ui/command/index.js';
 	import { Folder, BookBookmark, ArrowLeft } from '@lucide/svelte';
 
-	let { open = $bindable(false), item }: { open: boolean; item: ResourceItem | null } = $props();
+	let {
+		open = $bindable(false),
+		item,
+		project,
+		onadded
+	}: {
+		open: boolean;
+		item: Pick<ResourceItem, 'id'> | null;
+		/** Skips choosing a project: only its folders are offered */
+		project?: { id: string; title: string };
+		onadded?: (itemId: string) => void;
+	} = $props();
 
 	let step = $state<'project' | 'folder'>('project');
 
@@ -43,7 +54,7 @@
 		}
 	}
 
-	async function selectProject(project: Project) {
+	async function selectProject(project: { id: string; title: string }) {
 		selectedProject = { id: project.id, title: project.title };
 		folderLoading = true;
 		step = 'folder';
@@ -62,9 +73,11 @@
 		try {
 			await api.post(`/api/projects/${locationId}/items/${item.id}`, {});
 			toast.success(`Added to ${locationTitle}`);
+			onadded?.(item.id);
 		} catch (e) {
 			if (e instanceof Error && e.message.includes('already')) {
 				toast.info(`This item already exists in ${locationTitle}`);
+				onadded?.(item.id);
 			} else {
 				toast.error('Something went wrong');
 			}
@@ -80,7 +93,8 @@
 			projectResults = [];
 			folderSearch = '';
 			selectedProject = null;
-			searchProjects();
+			if (project) selectProject(project);
+			else searchProjects();
 		}
 	});
 </script>
@@ -111,9 +125,11 @@
 		</Command.List>
 	{:else}
 		<div class="flex items-center gap-2 border-b px-3 py-2 text-sm text-muted-foreground">
-			<button onclick={() => (step = 'project')} class="cursor-pointer hover:text-foreground">
-				<ArrowLeft size={14} />
-			</button>
+			{#if !project}
+				<button onclick={() => (step = 'project')} class="cursor-pointer hover:text-foreground">
+					<ArrowLeft size={14} />
+				</button>
+			{/if}
 			{selectedProject?.title}
 		</div>
 

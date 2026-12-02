@@ -24,6 +24,30 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
     private readonly Serilog.ILogger logger = Serilog.Log.ForContext<ChatToolExecutor>();
 
+    // With library search switched on, a project chat's search also looks outside the project, but keeps that part small
+    private const int ElsewhereSearchLimit = 5;
+    private const int ElsewhereTokenBudget = 5_000;
+    private const int BrowseElsewhereLimit = 10;
+    private const string LibraryOff = "library search is switched off for this chat";
+
+    /// <summary>
+    /// Which resources a chat may reach. Outside a project chat: all of them. In a project chat with library search on:
+    /// all of them too, but it says which are outside the project. With it off: only the project's own resources.
+    /// Persons and organisations aren't listed, because a project's resources link them without them being added
+    /// </summary>
+    private sealed class ProjectScope(HashSet<Guid>? projectItems, bool includeLibrary)
+    {
+        public static readonly ProjectScope WholeLibrary = new(null, true);
+        public bool Allows(Guid resourceId) => projectItems == null || includeLibrary || projectItems.Contains(resourceId);
+        public bool IsOutside(Guid resourceId) => projectItems != null && !projectItems.Contains(resourceId);
+        public string Label(Guid resourceId) => IsOutside(resourceId) ? " (not in this project)" : "";
+    }
+
+    private static async Task<ProjectScope> GetProjectScopeAsync(ProjectService projectService, ChatToolContext context)
+        => context.ProjectId is Guid id
+            ? new ProjectScope([.. await projectService.GetTreeItemIdsAsync(id)], context.IncludeLibrary)
+            : ProjectScope.WholeLibrary;
+
     public async Task<string> ExecuteAsync(MistralToolCall toolCall, string userQuestion, ChatToolContext context, CancellationToken cancellationToken)
     {
         // Tool names come from the model, so unknown ones share one metric instead of each creating their own
@@ -40,33 +64,37 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                 "search_library" => await HandleSearchAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
-                    args, userQuestion, context.ProjectId, context.ConnectionId, cancellationToken),
+                    args, userQuestion, context, cancellationToken),
                 "get_item_details" => await HandleGetItemDetailsAsync(
                     scope.ServiceProvider.GetRequiredService<ResourceService>(),
                     scope.ServiceProvider.GetRequiredService<PersonService>(),
                     scope.ServiceProvider.GetRequiredService<OrganisationService>(),
-                    args, context.ConnectionId, cancellationToken),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
                 "find_related_items" => await HandleFindRelatedItemsAsync(
                     scope.ServiceProvider.GetRequiredService<ResourceService>(),
                     scope.ServiceProvider.GetRequiredService<PersonService>(),
                     scope.ServiceProvider.GetRequiredService<OrganisationService>(),
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
-                    args, context.ConnectionId, cancellationToken),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
                 "search_item_content" => await HandleSearchItemContentAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
-                    args, context.ConnectionId, cancellationToken),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
                 "browse_library" => await HandleBrowseLibraryAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
-                    args, context.ProjectId, context.ConnectionId, cancellationToken),
+                    args, context, cancellationToken),
                 "find_similar_resources" => await HandleFindSimilarResourcesAsync(
                     scope.ServiceProvider.GetRequiredService<ChunkSearchIndexService>(),
-                    scope.ServiceProvider.GetRequiredService<ResourceService>(),
-                    args, context.ConnectionId, cancellationToken),
+                    scope.ServiceProvider.GetRequiredService<LibraryService>(),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
                 "search_attachment_content" => await HandleSearchAttachmentContentAsync(
                     scope.ServiceProvider.GetRequiredService<ChatService>(),
-                    args, context.ChatId, context.ConnectionId, cancellationToken),
+                    args, context, cancellationToken),
                 "list_project_documents" => await HandleListProjectDocumentsAsync(
                     scope.ServiceProvider.GetRequiredService<ProjectDocumentService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
@@ -166,45 +194,64 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         return sb.ToString();
     }
 
-    private async Task<string> HandleSearchAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, string userQuestion, Guid? rootId, string connectionId, CancellationToken ct)
+    private async Task<string> HandleSearchAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, string userQuestion, ChatToolContext context, CancellationToken ct)
     {
         string query = args.RootElement.GetProperty("query").GetString() ?? userQuestion;
         string? typeFilter = args.RootElement.TryGetProperty("type", out var t) ? t.GetString() : null;
         int limit = args.RootElement.TryGetProperty("limit", out var l) ? Math.Clamp(l.GetInt32(), 1, 30) : 15;
 
-        Guid[]? idsFilter = null;
-        if (rootId is Guid id)
-        {
-            idsFilter = await projectService.GetTreeItemIdsAsync(id);
-            // No filter means the whole library to the search, which a project chat must never see
-            if (idsFilter.Length == 0) return "This project has no library items yet.";
-        }
+        Guid[]? projectItems = context.ProjectId is Guid id ? await projectService.GetTreeItemIdsAsync(id) : null;
+        bool projectOnly = projectItems != null && !context.IncludeLibrary;
+
+        // An empty id filter means no filter at all, which a project-only search must never fall back to
+        if (projectOnly && projectItems!.Length == 0) return "This project has no library items yet.";
 
         logger.Debug("LLM searching for: {Query} (type={Type}, limit={Limit})", query, typeFilter ?? "any", limit);
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("search_library", $"Searching: {query}");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_library", $"Searching: {query}");
 
-        List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, limit, idsFilter, typeFilter, crop: false);
-        Dictionary<Guid, ResourceText> texts = await libraryService.GetResourceTextsAsync(results
-            .Where(r => r.Score >= RelevanceThreshold && r.MatchedChunks.Any(c => c.StartChar != null))
-            .Select(r => r.Item.Id));
-        string formatted = FormatSearchResults(results, texts);
+        // With library search on, a project chat searches twice, with the same embedding
+        float[] embedding = await embeddingService.GenerateEmbedding(query);
+
+        if (projectItems == null)
+            return await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, null, null, SearchResultTokenBudget);
+
+        if (projectOnly)
+            return await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, projectItems, null, SearchResultTokenBudget);
+
+        if (projectItems.Length == 0)
+        {
+            string library = await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, null, null, SearchResultTokenBudget);
+            return $"This project has no library items yet. Matches from the whole library, none of them in this project:\n\n{library}";
+        }
+
+        string inProject = await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, projectItems, null, SearchResultTokenBudget - ElsewhereTokenBudget);
+        string elsewhere = await SearchAndFormatAsync(libraryService, query, embedding, ElsewhereSearchLimit, typeFilter, null, projectItems, ElsewhereTokenBudget);
+
+        string formatted = $"IN THIS PROJECT:\n{inProject.TrimEnd()}\n\nELSEWHERE IN THE LIBRARY (not in this project):\n{elsewhere.TrimEnd()}";
         logger.Verbose("Search tool result: {Result}", formatted);
         return formatted;
     }
 
-    private async Task<string> HandleBrowseLibraryAsync(LibraryService libraryService, TaxonomySearchIndexService taxonomySearchIndexService, ProjectService projectService, JsonDocument args, Guid? rootId, string connectionId, CancellationToken ct)
+    private static async Task<string> SearchAndFormatAsync(LibraryService libraryService, string query, float[] embedding, int limit, string? typeFilter, Guid[]? onlyIds, Guid[]? excludeIds, int tokenBudget)
     {
-        string[] tagNames = GetStringArray(args, "tagNames");
+        List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, limit, onlyIds, typeFilter, excludeIds, crop: false, queryEmbedding: embedding);
+        Dictionary<Guid, ResourceText> texts = await libraryService.GetResourceTextsAsync(results
+            .Where(r => r.Score >= RelevanceThreshold && r.MatchedChunks.Any(c => c.StartChar != null))
+            .Select(r => r.Item.Id));
+
+        return FormatSearchResults(results, texts, tokenBudget);
+    }
+
+    private async Task<string> HandleBrowseLibraryAsync(LibraryService libraryService, TaxonomySearchIndexService taxonomySearchIndexService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)
+    {
         string[] regionNames = GetStringArray(args, "regionNames");
         string[] resourceTypeNames = GetStringArray(args, "resourceTypeNames");
         string[] journalNames = GetStringArray(args, "journalNames");
-        string tagFilterMode = args.RootElement.TryGetProperty("tagFilterMode", out var tfm) ? tfm.GetString() ?? "any" : "any";
         string? pubdateMin = args.RootElement.TryGetProperty("pubdateMin", out var pdMin) ? pdMin.GetString() : null;
         string? pubdateMax = args.RootElement.TryGetProperty("pubdateMax", out var pdMax) ? pdMax.GetString() : null;
         int limit = args.RootElement.TryGetProperty("limit", out var l) ? Math.Clamp(l.GetInt32(), 1, 50) : 20;
 
         (string Name, string Type)[] facetQueries = [
-            .. tagNames.Select(n => (n, TagService.TypeTag)),
             .. regionNames.Select(n => (n, RegionService.TypeTag)),
             .. resourceTypeNames.Select(n => (n, ResourceTypeService.TypeTag)),
             .. journalNames.Select(n => (n, JournalService.TypeTag))
@@ -238,21 +285,18 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
             return [.. ids];
         }
 
-        string[] tagIds = ExtractIds(tagNames, "tag");
         string[] regionIds = ExtractIds(regionNames, "region");
         string[] resourceTypeIds = ExtractIds(resourceTypeNames, "resource type");
         string[] journalIds = ExtractIds(journalNames, "journal");
 
         logger.Information(
-            "LLM browsing library: tags=[{TagNames}]->{TagIds} (mode={TagFilterMode}), regions=[{RegionNames}]->{RegionIds}, resourceTypes=[{ResourceTypeNames}]->{ResourceTypeIds}, journals=[{JournalNames}]->{JournalIds}, pubdateMin={PubdateMin}, pubdateMax={PubdateMax}, unresolved=[{Unresolved}]",
-            string.Join(", ", tagNames), string.Join(", ", tagIds), tagFilterMode,
+            "LLM browsing library: regions=[{RegionNames}]->{RegionIds}, resourceTypes=[{ResourceTypeNames}]->{ResourceTypeIds}, journals=[{JournalNames}]->{JournalIds}, pubdateMin={PubdateMin}, pubdateMax={PubdateMax}, unresolved=[{Unresolved}]",
             string.Join(", ", regionNames), string.Join(", ", regionIds),
             string.Join(", ", resourceTypeNames), string.Join(", ", resourceTypeIds),
             string.Join(", ", journalNames), string.Join(", ", journalIds),
             pubdateMin, pubdateMax, string.Join(", ", unresolved));
 
         bool anyFacetFullyUnresolved =
-            (tagNames.Length > 0 && tagIds.Length == 0) ||
             (regionNames.Length > 0 && regionIds.Length == 0) ||
             (resourceTypeNames.Length > 0 && resourceTypeIds.Length == 0) ||
             (journalNames.Length > 0 && journalIds.Length == 0);
@@ -260,40 +304,20 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (anyFacetFullyUnresolved)
             return $"No matching resources found. Could not resolve {string.Join(", ", unresolved)} — no match found in the library.";
 
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("browse_library", "Browsing library...");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("browse_library", "Browsing library...");
 
-        LibraryRequest request = new()
+        LibraryFilterOptions filters = new()
         {
-            Page = 1,
-            PageSize = 100,
-            FilterOptions = new LibraryFilterOptions
-            {
-                TypeFilter = ["resource"],
-                TagFilter = tagIds,
-                TagFilterMode = tagFilterMode,
-                RegionFilter = regionIds,
-                ResourceTypeFilter = resourceTypeIds,
-                JournalFilter = journalIds,
-                PubdateMin = pubdateMin,
-                PubdateMax = pubdateMax
-            }
+            TypeFilter = ["resource"],
+            RegionFilter = regionIds,
+            ResourceTypeFilter = resourceTypeIds,
+            JournalFilter = journalIds,
+            PubdateMin = pubdateMin,
+            PubdateMax = pubdateMax
         };
+        bool dateFiltered = pubdateMin != null || pubdateMax != null;
 
-        LibraryResult result = await libraryService.GetLibraryAsync(request);
-        IEnumerable<LibraryItem> items = result.Items;
-
-        if (rootId is Guid id)
-        {
-            Guid[] projectItemIds = await projectService.GetTreeItemIdsAsync(id);
-            HashSet<Guid> allowed = [.. projectItemIds];
-            items = items.Where(i => allowed.Contains(i.Id));
-        }
-
-        List<LibraryItem> limited = items.Take(limit).ToList();
-
-        logger.Debug("browse_library matched {TotalCount} resources ({ReturnedCount} returned)", result.TotalCount, limited.Count);
-
-        var sb = new StringBuilder();
+        StringBuilder sb = new();
 
         if (unresolved.Count > 0)
             sb.AppendLine($"Note: could not resolve {string.Join(", ", unresolved)} — no match found in the library.");
@@ -301,25 +325,55 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (fuzzyMatches.Count > 0)
             sb.AppendLine($"Note: some names were matched approximately - {string.Join("; ", fuzzyMatches)}. Mention this to the user if the results don't look right.");
 
-        if (limited.Count == 0)
+        Guid[]? projectItems = context.ProjectId is Guid id ? await projectService.GetTreeItemIdsAsync(id) : null;
+
+        if (projectItems == null || !context.IncludeLibrary)
         {
-            sb.AppendLine("No matching resources found.");
+            // An empty onlyIds matches nothing, so an empty project-only browse finds nothing rather than everything
+            (LibraryItem[] items, int total) = await libraryService.BrowseAsync(filters, limit, onlyIds: projectItems, ct: ct);
+            AppendBrowseResults(sb, items, total, dateFiltered);
             return sb.ToString();
         }
 
-        foreach (LibraryItem item in limited)
-        {
-            sb.AppendLine($"{item.Name} ({item.Type})");
-            sb.AppendLine($"Cite as: [SRC:{item.Id}]");
-            if (item.PublicationDate.HasValue) sb.AppendLine($"Published: {item.PublicationDate.Value:yyyy-MM-dd}");
-            if (!string.IsNullOrWhiteSpace(item.Description)) sb.AppendLine($"Description: {item.Description}");
-            sb.AppendLine();
-        }
+        sb.AppendLine("IN THIS PROJECT:");
+        (LibraryItem[] inProject, int inProjectTotal) = await libraryService.BrowseAsync(filters, limit, onlyIds: projectItems, ct: ct);
+        AppendBrowseResults(sb, inProject, inProjectTotal, dateFiltered);
+
+        sb.AppendLine();
+        sb.AppendLine("ELSEWHERE IN THE LIBRARY (not in this project):");
+        (LibraryItem[] elsewhere, int elsewhereTotal) = await libraryService.BrowseAsync(filters, BrowseElsewhereLimit, excludeIds: projectItems, ct: ct);
+        AppendBrowseResults(sb, elsewhere, elsewhereTotal, dateFiltered);
 
         return sb.ToString();
     }
 
-    private async Task<string> HandleFindSimilarResourcesAsync(ChunkSearchIndexService chunkSearchIndexService, ResourceService resourceService, JsonDocument args, string connectionId, CancellationToken ct)
+    private static void AppendBrowseResults(StringBuilder sb, LibraryItem[] items, int totalCount, bool dateFiltered)
+    {
+        if (items.Length == 0)
+        {
+            sb.AppendLine("No matching resources found.");
+            return;
+        }
+
+        if (totalCount > items.Length)
+            sb.AppendLine($"{totalCount} matches, showing the {items.Length} most recently published. Narrow the filters to see the others.");
+
+        foreach (LibraryItem item in items)
+        {
+            sb.AppendLine($"{item.Name} ({item.Type})");
+            sb.AppendLine($"Cite as: [SRC:{item.Id}]");
+
+            if (item.PublicationDate.HasValue)
+                sb.AppendLine($"Published: {FormatPublicationDate(item.PublicationDate, item.PublicationDatePrecision)}");
+            else if (dateFiltered)
+                sb.AppendLine("Published: unknown (undated resources are kept in date filters, so this one may fall outside the range)");
+
+            if (!string.IsNullOrWhiteSpace(item.Description)) sb.AppendLine($"Description: {item.Description}");
+            sb.AppendLine();
+        }
+    }
+
+    private async Task<string> HandleFindSimilarResourcesAsync(ChunkSearchIndexService chunkSearchIndexService, LibraryService libraryService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)
     {
         if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var resourceId))
             return "Error: invalid or missing id";
@@ -327,29 +381,37 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         int limit = args.RootElement.TryGetProperty("limit", out var l) ? Math.Clamp(l.GetInt32(), 1, 20) : 10;
 
         logger.Information("LLM finding resources similar to: {ResourceId}", resourceId);
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("find_similar_resources", "Finding similar resources...");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("find_similar_resources", "Finding similar resources...");
 
         List<(Guid ResourceId, float Score)> results = await chunkSearchIndexService.RecommendSimilarAsync(resourceId, limit, 0.65f);
         logger.Debug("find_similar_resources matched {Count} resources: {Scores}", results.Count, string.Join(", ", results.Select(r => $"{r.ResourceId}={r.Score:F2}")));
         if (results.Count == 0) return "No similar resources found.";
 
-        Resource[] resources = await resourceService.GetByIdsAsync(results.Select(r => r.ResourceId));
-        Dictionary<Guid, Resource> lookup = resources.ToDictionary(r => r.Id);
+        // The library view leaves out trashed resources
+        Dictionary<Guid, LibraryItem> lookup = (await libraryService.GetLibraryItemsByIdsAsync([.. results.Select(r => r.ResourceId)])).ToDictionary(i => i.Id);
+        ProjectScope projectScope = await GetProjectScopeAsync(projectService, context);
 
-        var sb = new StringBuilder();
+        StringBuilder sb = new();
+        int hidden = 0;
+
         foreach ((Guid id, float score) in results)
         {
-            if (!lookup.TryGetValue(id, out Resource? resource)) continue;
-            sb.AppendLine($"{resource.Title} (resource)");
-            sb.AppendLine($"Cite as: [SRC:{resource.Id}]");
+            if (!lookup.TryGetValue(id, out LibraryItem? item)) continue;
+            if (!projectScope.Allows(id)) { hidden++; continue; }
+
+            sb.AppendLine($"{item.Name} (resource){projectScope.Label(id)}");
+            sb.AppendLine($"Cite as: [SRC:{item.Id}]");
             sb.AppendLine($"Similarity: {score:F2}");
             sb.AppendLine();
         }
 
+        if (hidden > 0)
+            sb.AppendLine($"{hidden} similar resources elsewhere in the library are hidden because {LibraryOff}");
+
         return sb.Length > 0 ? sb.ToString() : "No similar resources found.";
     }
 
-    private async Task<string> HandleSearchItemContentAsync(LibraryService libraryService, JsonDocument args, string connectionId, CancellationToken ct)
+    private async Task<string> HandleSearchItemContentAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)
     {
         if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var itemId))
             return "Error: invalid or missing id";
@@ -359,7 +421,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (string.IsNullOrWhiteSpace(query))
             return "Error: query is required";
 
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("search_item_content", $"Searching item content: {query}");
+        if (type == "resource" && !(await GetProjectScopeAsync(projectService, context)).Allows(itemId))
+            return $"Error: this resource isn't in this project, and {LibraryOff}";
+
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_item_content", $"Searching item content: {query}");
 
         List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, 1, [itemId], type, chunksPerParent: 8, crop: false);
         LibraryItemWithChunks? match = results.FirstOrDefault(r => r.Item.Id == itemId);
@@ -378,14 +443,14 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         return sb.ToString();
     }
 
-    private async Task<string> HandleGetItemDetailsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, JsonDocument args, string connectionId, CancellationToken ct = default)
+    private async Task<string> HandleGetItemDetailsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct = default)
     {
         if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var id))
             return "Error: invalid or missing ID";
 
         string type = args.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
 
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("get_item_details", "Getting details...");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("get_item_details", "Getting details...");
 
         StringBuilder sb = new();
 
@@ -395,8 +460,12 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                 ResourceDetailDto? r = await resourceService.GetDetailAsync(id, ct);
                 if (r == null || r.Trashed) return "Error: resource not found";
 
+                ProjectScope projectScope = await GetProjectScopeAsync(projectService, context);
+                if (!projectScope.Allows(r.Id)) return $"Error: this resource isn't in this project, and {LibraryOff}";
+
                 sb.AppendLine($"Title: {r.Title}");
                 sb.AppendLine($"Cite as: [SRC:{r.Id}]");
+                if (projectScope.IsOutside(r.Id)) sb.AppendLine("Not in this project yet");
                 AppendField(sb, "Type", r.TypeName);
                 AppendField(sb, "Published", FormatPublicationDate(r.PublicationDate, r.PublicationDatePrecision));
                 AppendField(sb, "Journal", r.JournalName);
@@ -449,16 +518,16 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         return sb.ToString();
     }
 
-    private async Task<string> HandleFindRelatedItemsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, LibraryService libraryService, JsonDocument args, string connectionId, CancellationToken ct = default)
+    private async Task<string> HandleFindRelatedItemsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, LibraryService libraryService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct = default)
     {
         if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var id))
             return "Error: invalid or missing ID";
 
         string type = args.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("find_related_items", "Finding related items...");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("find_related_items", "Finding related items...");
 
         string header;
-        (string Heading, RelationItemDto[] Items)[] groups;
+        (string Heading, RelationItemDto[] Items, bool Resources)[] groups;
 
         switch (type)
         {
@@ -468,9 +537,9 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
                 header = $"Related items for resource: {r.Title} [SRC:{r.Id}]";
                 groups = [
-                    ("Authors", r.Authors),
-                    ("Organisations", r.Organisations),
-                    ("Persons", r.RelatedPersons)
+                    ("Authors", r.Authors, false),
+                    ("Organisations", r.Organisations, false),
+                    ("Persons", r.RelatedPersons, false)
                 ];
                 break;
 
@@ -480,10 +549,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
                 header = $"Related items for person: {p.Name} [SRC:{p.Id}]";
                 groups = [
-                    ("Resources they authored", p.Authored),
-                    ("Other resources they're linked to", p.RelatedResources),
-                    ("Organisations", p.RelatedOrganisations),
-                    ("Related persons", [.. p.SourcePersons, .. p.TargetPersons])
+                    ("Resources they authored", p.Authored, true),
+                    ("Other resources they're linked to", p.RelatedResources, true),
+                    ("Organisations", p.RelatedOrganisations, false),
+                    ("Related persons", [.. p.SourcePersons, .. p.TargetPersons], false)
                 ];
                 break;
 
@@ -493,10 +562,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
                 header = $"Related items for organisation: {o.Name} [SRC:{o.Id}]";
                 groups = [
-                    ("Resources it authored", o.Authored),
-                    ("Other resources it's linked to", o.RelatedResources),
-                    ("Members", o.Persons),
-                    ("Related organisations", [.. o.SourceOrganisations, .. o.TargetOrganisations])
+                    ("Resources it authored", o.Authored, true),
+                    ("Other resources it's linked to", o.RelatedResources, true),
+                    ("Members", o.Persons, false),
+                    ("Related organisations", [.. o.SourceOrganisations, .. o.TargetOrganisations], false)
                 ];
                 break;
 
@@ -506,18 +575,22 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
         // The detail queries are shared with the inspector and include trashed items, which the chat must not see
         HashSet<Guid> live = await libraryService.GetLiveItemIdsAsync(groups.SelectMany(g => g.Items).Select(i => i.Id), ct);
+        ProjectScope projectScope = await GetProjectScopeAsync(projectService, context);
 
         StringBuilder sb = new();
         sb.AppendLine(header);
         bool any = false;
+        int hidden = 0;
 
-        foreach ((string heading, RelationItemDto[] items) in groups)
+        foreach ((string heading, RelationItemDto[] items, bool resources) in groups)
         {
             // One line per item: an item linked twice (e.g. as production and as subject) lists both roles
-            List<IGrouping<Guid, RelationItemDto>> shown = [.. items
+            List<IGrouping<Guid, RelationItemDto>> linked = [.. items
                 .Where(i => live.Contains(i.Id))
                 .GroupBy(i => i.Id)
                 .OrderBy(g => g.First().Name, StringComparer.OrdinalIgnoreCase)];
+            List<IGrouping<Guid, RelationItemDto>> shown = resources ? [.. linked.Where(g => projectScope.Allows(g.Key))] : linked;
+            hidden += linked.Count - shown.Count;
             if (shown.Count == 0) continue;
 
             any = true;
@@ -529,12 +602,19 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                 RelationItemDto first = item.First();
                 string name = first.FileType == "organisation" ? $"{first.Name} (organisation)" : first.Name;
                 string[] roles = [.. item.Select(i => i.Role ?? i.Relation).OfType<string>().Where(s => s.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)];
+                string where = resources ? projectScope.Label(item.Key) : "";
 
-                sb.AppendLine(roles.Length > 0 ? $"- {name} ({string.Join(", ", roles)}) [SRC:{item.Key}]" : $"- {name} [SRC:{item.Key}]");
+                sb.AppendLine(roles.Length > 0 ? $"- {name} ({string.Join(", ", roles)}){where} [SRC:{item.Key}]" : $"- {name}{where} [SRC:{item.Key}]");
             }
         }
 
-        if (!any) sb.AppendLine("No related items found");
+        if (hidden > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"{hidden} more linked resources are elsewhere in the library, hidden because {LibraryOff}");
+        }
+        else if (!any) sb.AppendLine("No related items found");
+
         return sb.ToString();
     }
 
@@ -563,7 +643,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         }
     };
 
-    private async Task<string> HandleSearchAttachmentContentAsync(ChatService chatService, JsonDocument args, Guid chatId, string connectionId, CancellationToken ct)
+    private async Task<string> HandleSearchAttachmentContentAsync(ChatService chatService, JsonDocument args, ChatToolContext context, CancellationToken ct)
     {
         if (!args.RootElement.TryGetProperty("attachmentId", out var idProp) || !Guid.TryParse(idProp.GetString(), out var attachmentId))
             return "Error: invalid or missing attachmentId";
@@ -572,10 +652,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (string.IsNullOrWhiteSpace(query))
             return "Error: query is required";
 
-        await hubContext.Clients.Client(connectionId).ChatToolStatus("search_attachment_content", $"Searching attached file: {query}");
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_attachment_content", $"Searching attached file: {query}");
 
         MessageAttachments? attachment = await chatService.GetAttachmentByIdAsync(attachmentId);
-        if (attachment == null || attachment.ChatId != chatId)
+        if (attachment == null || attachment.ChatId != context.ChatId)
             return "Error: attachment not found in this chat";
 
         string citeLine = $"Cite as: [ATTACH:{attachment.Id}]";
