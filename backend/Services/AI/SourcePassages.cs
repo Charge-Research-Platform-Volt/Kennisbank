@@ -115,7 +115,7 @@ public static class SourcePassages
         return -1;
     }
 
-    /// <summary>The slice with a label line saying where it is: its pages and the section opens in</summary>
+    /// <summary>The slice with a label line saying where it is: its pages (or lines, when the text has no pages) and the section it opens in</summary>
     private static string Format(ResourceText text, List<(int Position, string Heading)> headings, int start, int end)
     {
         while (start < end && char.IsWhiteSpace(text.Text[start])) start++;
@@ -127,6 +127,13 @@ public static class SourcePassages
         {
             int lastPage = text.PageAt(end - 1) ?? firstPage;
             location.Add(lastPage > firstPage ? $"pp. {firstPage}-{lastPage}" : $"p. {firstPage}");
+        }
+        else
+        {
+            // Without pages, the lines say where read_library_item can read on
+            int firstLine = DocumentReader.LineAt(text.Text, start);
+            int lastLine = DocumentReader.LineAt(text.Text, end - 1);
+            location.Add(lastLine > firstLine ? $"lines {firstLine}-{lastLine}" : $"line {firstLine}");
         }
 
         // Left out when the passage opens with the heading itself

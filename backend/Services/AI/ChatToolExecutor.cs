@@ -15,7 +15,6 @@ namespace KnowledgeBank.Services.AI;
 public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunkSearchIndexService attachmentChunkSearchIndexService, IServiceScopeFactory scopeFactory, IHubContext<AppHub, IAppHubClient> hubContext, UsageMetrics usageMetrics)
 {
     private const float RelevanceThreshold = 0.25f;
-    private const int MaxReadDocumentChars = 32_000;
 
     // Upper bound for one search result in the model's context. Tokens are estimated at ~3 characters each,
     // which overestimates, so the real size stays below this
@@ -86,6 +85,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
                     args, context, cancellationToken),
+                "read_library_item" => await HandleReadLibraryItemAsync(
+                    scope.ServiceProvider.GetRequiredService<LibraryService>(),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context),
                 "browse_library" => await HandleBrowseLibraryAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>(),
@@ -221,7 +224,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
             // An empty id filter means no filter at all, which a project-only search must never fall back to
             List<LibraryItemWithChunks> found = projectItems!.Length == 0 ? [] :
                 await libraryService.SearchContentAsync(query, limit, projectItems, typeFilter, crop: false, queryEmbedding: embedding);
-            float? projectBest = found.Where(r => r.Score >= RelevanceThreshold).Select(r => (float?)r.Score).Max();
+            float? projectBest = found.Where(r => r.Score >= RelevanceThreshold).Max(r => (float?)r.Score);
 
             List<LibraryItemWithChunks> elsewhereLib = await libraryService.SearchContentAsync(query, LibraryHintLimit, null, typeFilter, projectItems, chunksPerParent: 1, queryEmbedding: embedding);
             await hubContext.Clients.Client(context.ConnectionId).ChatLibraryHint(projectBest != null, PickLibraryHints(elsewhereLib, projectBest));
@@ -468,6 +471,39 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         sb.AppendLine(string.Join("\n---\n", SourcePassages.Build(match.MatchedChunks, text)));
         return sb.ToString();
     }
+
+    private async Task<string> HandleReadLibraryItemAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, ChatToolContext context)
+    {
+        if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out Guid id))
+            return "Error: invalid or missing id";
+
+        if (!(await GetProjectScopeAsync(projectService, context)).Allows(id))
+            return $"Error: this resource isn't in this project, and {LibraryOff}";
+
+        // The library view leaves out trashed resources
+        LibraryItem? item = (await libraryService.GetLibraryItemsByIdsAsync([id])).FirstOrDefault();
+        if (item == null || item.Type != "resource")
+            return "Error: resource not found. Only resources have a text to read; use get_item_details for persons and organisations";
+
+        ResourceText? text = (await libraryService.GetResourceTextsAsync([id])).GetValueOrDefault(id);
+        if (text == null || string.IsNullOrWhiteSpace(text.Text))
+            return "This resource has no stored text (no file, or its text isn't extracted yet). Use get_item_details for its description";
+
+        string? pages = GetOptionalString(args, "pages");
+        int? offset = GetOptionalInt(args, "offset");
+        int? limit = GetOptionalInt(args, "limit");
+        logger.Debug("LLM reading {Name} ({Id}): pages={Pages}, offset={Offset}, limit={Limit}", item.Name, id, pages, offset, limit);
+
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("read_library_item", $"Reading {item.Name}");
+
+        return DocumentReader.Read(item.Name, $"Cite as: [SRC:{item.Id}]", text.Text, text.PageStarts, pages, offset, limit);
+    }
+
+    private static string? GetOptionalString(JsonDocument args, string name)
+        => args.RootElement.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+
+    private static int? GetOptionalInt(JsonDocument args, string name)
+        => args.RootElement.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int value) ? value : null;
 
     private async Task<string> HandleGetItemDetailsAsync(ResourceService resourceService, PersonService personService, OrganisationService organisationService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct = default)
     {
@@ -783,10 +819,9 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         ProjectDocumentVersion latest = document.Versions!.MaxBy(v => v.VersionNumber)!;
         if (string.IsNullOrWhiteSpace(latest.ExtractedText))
             return "This document's text isn't available yet (still processing, or processing failed)";
-        if (latest.ExtractedText.Length > MaxReadDocumentChars)
-            return $"This document is too long to read in full. Use search_project_documents with documentId \"{document.Id}\" to find the relevant sections";
 
-        return $"{document.Title} (version {latest.VersionNumber})\nCite as: [DOC:{document.Id}]\n\n{latest.ExtractedText}";
+        return DocumentReader.Read($"{document.Title} (version {latest.VersionNumber})", $"Cite as: [DOC:{document.Id}]", latest.ExtractedText, null,
+            null, GetOptionalInt(args, "offset"), GetOptionalInt(args, "limit"));
     }
 
     internal static string[] GetStringArray(JsonDocument args, string propertyName)

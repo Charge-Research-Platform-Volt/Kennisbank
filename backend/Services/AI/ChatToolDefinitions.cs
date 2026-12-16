@@ -68,6 +68,24 @@ public static class ChatToolDefinitions
         }
     );
 
+    public static readonly MistralFunction ReadLibraryItem = new(
+        "read_library_item",
+        "Read a library resource's full text in pieces. Use it when the question is about a document as a whole (a summary, its structure, every recommendation in it) or when search passages aren't enough; search first to find where to look. Documents with pages (PDFs, slides) are read by pages, e.g. \"12-20\", at most 20 pages per call; others by lines with offset and limit. Each call returns at most ~25k tokens and says where to continue. The first call on a long document without pages or offset starts with an outline of its headings and where they are.",
+        new
+        {
+            type = "object",
+            properties = new
+            {
+                id = new { type = "string", description = "Resource UUID" },
+                pages = new { type = "string", description = "Page or page range to read, e.g. \"12\" or \"12-20\". Only for documents with pages." },
+                offset = new { type = "integer", description = "Line to start at (1-based). Works for every document." },
+                limit = new { type = "integer", description = "Most lines to read." }
+            },
+            required = new[] { "id" },
+            additionalProperties = false
+        }
+    );
+
     public static readonly MistralFunction BrowseLibrary = new(
         "browse_library",
         "Browse resources using structured filters — regions, resource types, journals, publication date range — instead of semantic text search. Use this when the user asks for items matching specific facets (e.g. \"reports from 2024\", \"what do we have from the Netherlands?\") rather than a topical question. Facet values are names, not IDs — they are resolved automatically; unresolved names are reported back. Results are newest first. Only matches resources, not people or organisations. In a project chat with library search switched on, the results come in two sections, like search_library.",
@@ -143,20 +161,22 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction ReadProjectDocument = new(
         "read_project_document",
-        "Read the full text of the latest version of one of this project's documents. Only works for short documents; for long ones it tells you to use search_project_documents instead.",
+        "Read the latest version of one of this project's documents. Short documents come back whole; long ones in pieces by lines (offset and limit) of at most ~25k tokens, starting with an outline of their headings, and each piece says where to continue. Use search_project_documents first when you only need specific information.",
         new
         {
             type = "object",
             properties = new
             {
-                documentId = new { type = "string", description = "The document's UUID" }
+                documentId = new { type = "string", description = "The document's UUID" },
+                offset = new { type = "integer", description = "Line to start at (1-based)" },
+                limit = new { type = "integer", description = "Most lines to read" }
             },
             required = new[] { "documentId" },
             additionalProperties = false
         }
     );
 
-    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, SearchItemContent, BrowseLibrary, FindSimilarResources, SearchAttachmentContent];
+    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, SearchItemContent, ReadLibraryItem, BrowseLibrary, FindSimilarResources, SearchAttachmentContent];
     public static readonly MistralFunction[] ProjectDocuments = [ListProjectDocuments, SearchProjectDocuments, ReadProjectDocument];
     public static readonly MistralFunction[] All = [.. Library, .. ProjectDocuments];
 

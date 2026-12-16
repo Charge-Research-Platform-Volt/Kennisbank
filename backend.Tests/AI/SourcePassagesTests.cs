@@ -15,6 +15,14 @@ public class SourcePassagesTests
     private static ResourceText Text(string text, int[]? pageStarts = null)
         => new() { ResourceId = Guid.NewGuid(), Text = text, PageStarts = pageStarts, ExtractedAt = DateTime.UtcNow };
 
+    // The slicing tests are about which text a passage holds, so they leave out the "(lines a-b)" label that every
+    // slice of a text without pages opens with; the label tests below check it
+    private static List<string> BuildSlices(List<MatchedChunk> matches, ResourceText? text, int contextChars = SourcePassages.ContextChars)
+        => [.. SourcePassages.Build(matches, text, contextChars).Select(WithoutLineLabel)];
+
+    private static string WithoutLineLabel(string passage)
+        => passage.StartsWith("(line", StringComparison.Ordinal) ? passage[(passage.IndexOf('\n') + 1)..] : passage;
+
     [Fact]
     public void WithoutText_ChunksAreShownAsTheyAre()
     {
@@ -37,7 +45,7 @@ public class SourcePassagesTests
     [Fact]
     public void WithoutContext_ThePassageIsTheBareChunk()
     {
-        string passage = Assert.Single(SourcePassages.Build([ChunkOf(15)], Text(Body), contextChars: 0));
+        string passage = Assert.Single(BuildSlices([ChunkOf(15)], Text(Body), contextChars: 0));
 
         Assert.Equal(Paragraph(15), passage);
     }
@@ -46,7 +54,7 @@ public class SourcePassagesTests
     public void Slice_AddsTheWholeParagraphsAroundTheChunkThatFit()
     {
         // 250 characters of context reach into paragraphs 12 and 18, which don't fit whole
-        string passage = Assert.Single(SourcePassages.Build([ChunkOf(15)], Text(Body), contextChars: 250));
+        string passage = Assert.Single(BuildSlices([ChunkOf(15)], Text(Body), contextChars: 250));
 
         Assert.Equal(string.Join("\n\n", Enumerable.Range(13, 5).Select(Paragraph)), passage);
     }
@@ -54,8 +62,8 @@ public class SourcePassagesTests
     [Fact]
     public void ChunkNearTheEdges_ReachesTheStartAndEndOfTheText()
     {
-        Assert.StartsWith(Paragraph(0), Assert.Single(SourcePassages.Build([ChunkOf(1)], Text(Body), contextChars: 250)));
-        Assert.EndsWith(Paragraph(ParagraphCount - 1), Assert.Single(SourcePassages.Build([ChunkOf(ParagraphCount - 2)], Text(Body), contextChars: 250)));
+        Assert.StartsWith(Paragraph(0), Assert.Single(BuildSlices([ChunkOf(1)], Text(Body), contextChars: 250)));
+        Assert.EndsWith(Paragraph(ParagraphCount - 1), Assert.Single(BuildSlices([ChunkOf(ParagraphCount - 2)], Text(Body), contextChars: 250)));
     }
 
     [Fact]
@@ -65,7 +73,7 @@ public class SourcePassagesTests
         int start = text.IndexOf("Sentence number 50", StringComparison.Ordinal);
         int end = text.IndexOf("Sentence number 52", StringComparison.Ordinal) - 1;
 
-        string passage = Assert.Single(SourcePassages.Build([new MatchedChunk("chunk", start, end)], Text(text), contextChars: 100));
+        string passage = Assert.Single(BuildSlices([new MatchedChunk("chunk", start, end)], Text(text), contextChars: 100));
 
         Assert.StartsWith("Sentence number ", passage);
         Assert.EndsWith("ends here.", passage);
@@ -75,7 +83,7 @@ public class SourcePassagesTests
     [Fact]
     public void OverlappingSlices_AreMerged()
     {
-        string passage = Assert.Single(SourcePassages.Build([ChunkOf(15), ChunkOf(17)], Text(Body), contextChars: 250));
+        string passage = Assert.Single(BuildSlices([ChunkOf(15), ChunkOf(17)], Text(Body), contextChars: 250));
 
         Assert.Equal(string.Join("\n\n", Enumerable.Range(13, 7).Select(Paragraph)), passage);
     }
@@ -83,7 +91,7 @@ public class SourcePassagesTests
     [Fact]
     public void SlicesWithOnlyWhitespaceBetween_AreMerged()
     {
-        string passage = Assert.Single(SourcePassages.Build([ChunkOf(10), ChunkOf(11)], Text(Body), contextChars: 0));
+        string passage = Assert.Single(BuildSlices([ChunkOf(10), ChunkOf(11)], Text(Body), contextChars: 0));
 
         Assert.Equal($"{Paragraph(10)}\n\n{Paragraph(11)}", passage);
     }
@@ -91,7 +99,7 @@ public class SourcePassagesTests
     [Fact]
     public void Passages_KeepTheRankOfTheirBestChunk()
     {
-        List<string> passages = SourcePassages.Build([ChunkOf(25), new MatchedChunk("metadata"), ChunkOf(11), ChunkOf(10), ChunkOf(2)], Text(Body), contextChars: 0);
+        List<string> passages = BuildSlices([ChunkOf(25), new MatchedChunk("metadata"), ChunkOf(11), ChunkOf(10), ChunkOf(2)], Text(Body), contextChars: 0);
 
         Assert.Equal([Paragraph(25), "metadata", $"{Paragraph(10)}\n\n{Paragraph(11)}", Paragraph(2)], passages);
     }
@@ -113,6 +121,28 @@ public class SourcePassagesTests
     }
 
     [Fact]
+    public void Label_ShowsTheLinesWhenTheTextHasNoPages()
+    {
+        // Paragraph i is on line 2i + 1, with an empty line between paragraphs
+        Assert.Equal($"(line 31)\n{Paragraph(15)}", Assert.Single(SourcePassages.Build([ChunkOf(15)], Text(Body), contextChars: 0)));
+        Assert.StartsWith("(lines 31-33)\n", Assert.Single(SourcePassages.Build([ChunkOf(15), ChunkOf(16)], Text(Body), contextChars: 0)));
+    }
+
+    [Fact]
+    public void Label_LinesMatchWhatReadingByLinesShows()
+    {
+        string text = "# Report\n\nIntro line.\n\n## Findings\nFirst finding.\nSecond finding.\n\nClosing.";
+        int start = text.IndexOf("First", StringComparison.Ordinal);
+        int end = text.IndexOf("Second", StringComparison.Ordinal) + "Second finding.".Length;
+
+        string passage = Assert.Single(SourcePassages.Build([new MatchedChunk("chunk", start, end)], Text(text), contextChars: 0));
+        string read = DocumentReader.Read("Report", "Cite as: x", text, null, null, offset: 6, limit: 2);
+
+        Assert.StartsWith("(lines 6-7, section \"Findings\")\n", passage);
+        Assert.Contains("6: First finding.\n7: Second finding.", read);
+    }
+
+    [Fact]
     public void Label_ShowsTheSectionTheSliceOpensIn()
     {
         string text = "# Introduction\n\nOpening words.\n\n## Results\n\nFirst finding.\n\nSecond finding.";
@@ -120,7 +150,7 @@ public class SourcePassagesTests
 
         string passage = Assert.Single(SourcePassages.Build([new MatchedChunk("chunk", start, text.Length)], Text(text), contextChars: 0));
 
-        Assert.Equal("(section \"Results\")\nSecond finding.", passage);
+        Assert.Equal("(line 9, section \"Results\")\nSecond finding.", passage);
     }
 
     [Fact]
@@ -131,7 +161,7 @@ public class SourcePassagesTests
 
         string passage = Assert.Single(SourcePassages.Build([new MatchedChunk("chunk", start, text.Length)], Text(text), contextChars: 0));
 
-        Assert.Equal("## Results\n\nFirst finding.", passage);
+        Assert.Equal("(lines 5-7)\n## Results\n\nFirst finding.", passage);
     }
 
     [Fact]
