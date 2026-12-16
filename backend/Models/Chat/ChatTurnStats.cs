@@ -12,4 +12,6 @@ public class ChatTurnStats
     public int PromptTokens { get; set; }
     public int CompletionTokens { get; set; }
     public List<string> ToolResults { get; } = [];
+    /// <summary>Which safety net ended the tool rounds ("rounds", "tool calls" or "context"), or null when the model stopped by itself</summary>
+    public string? LimitHit { get; set; }
 }

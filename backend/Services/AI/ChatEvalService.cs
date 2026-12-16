@@ -167,6 +167,7 @@ public class ChatEvalService(IServiceScopeFactory scopeFactory)
                 turn.PromptTokens = stats.PromptTokens;
                 turn.CompletionTokens = stats.CompletionTokens;
                 turn.ToolResults = stats.ToolResults;
+                turn.LimitHit = stats.LimitHit;
                 (turn.Citations, turn.UnsupportedCitations) = CheckCitations(answer, stats.ToolResults);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

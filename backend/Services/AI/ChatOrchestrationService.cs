@@ -14,7 +14,11 @@ namespace KnowledgeBank.Services.AI;
 public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatService chatService, MistralStatusService mistralStatusService, IServiceScopeFactory scopeFactory, IHubContext<AppHub, IAppHubClient> hubContext, ChatToolExecutor toolExecutor, UsageMetrics usageMetrics)
 {
     private const int MaxToolIterations = 14;
-    private const int MaxCallsPerTool = 5;
+    // Safety nets, not steering: a normal turn never reaches them. They stop a turn that has gone wrong (a loop, or a
+    // context too large for the request) and send it to a final round without tools, so it still ends with an answer.
+    // Placeholders until calibration; history plus this growth must stay well inside the model's context window
+    private const int MaxToolCallsPerTurn = 50;
+    private const int MaxTurnGrowthTokens = 150_000;
     private const int MaxHistoryTokens = 80_000;
     private const int MaxSummaryTokens = 2000;
     private const int MessagesKeptUncompacted = 10;
@@ -51,6 +55,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         - Chain tools when needed: search → get_item_details → find_related_items to build a complete picture.
         - Tool results sometimes reference other items by UUID outside of "Cite as:" lines (e.g. "- Author: Name [SRC:uuid]" in find_related_items output). The UUID inside those brackets is also a valid id for a follow-up get_item_details or find_related_items call — extract just the UUID characters for the tool call's id argument (no brackets there, it's a JSON parameter, not text shown to the user). Only chase this when the user's question actually needs that specific item's details, not by default for every reference you see. This never changes how you cite: in your own answer text a UUID must always still appear as the full [SRC:uuid] or [ATTACH:uuid] form, never bare.
         - If a search returns no relevant results, try again with a broader or differently-worded query before giving up — but if two or three attempts still find nothing useful, stop searching rather than repeating similar queries. If a search already returned useful content, don't keep narrowing the query chasing more specific angles the user didn't ask for — use what you found.
+        - Scale your tool use to the question: a single fact usually needs one or two searches, a comparison or broad overview needs more. Stop once you have enough to answer well.
         - search_library returns the most relevant passages of each hit, quoted verbatim from the source. If a hit looks relevant but you need more of it, use search_item_content on that item's id with a focused query to get more passages — most useful for resources. Hits listed under "More matches" have no passages shown yet: use search_item_content to read them before relying on them. A passage can start with its location, like (pp. 12-13, section "Results"): mention the page when quoting or citing a specific passage.
         - Use browse_library instead of search_library when the user asks for items matching specific facets (regions, resource types, journals, publication date range) rather than a topic — e.g. "reports from 2024" or "what do we have from the Netherlands". It takes facet names directly, not IDs.
         - Use find_similar_resources to broaden coverage of a subject once you've found one relevant resource — it surfaces content-similar resources a text search might miss, useful both when the user explicitly asks for "more like this" and whenever you want a fuller picture of a topic than search_library alone found. Distinct from find_related_items, which follows explicit tags/authors/organisations rather than content similarity.
@@ -294,8 +299,11 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         if (attachmentNote != null)
             messages.Add(new { role = "system", content = attachmentNote });
 
-        Dictionary<string, int> toolCallCounts = [];
         HashSet<string> executedToolCalls = [];
+        int toolCallsLeft = MaxToolCallsPerTurn;
+        int? firstRoundPromptTokens = null;
+        int lastRoundPromptTokens = 0;
+        bool finalRound = false;
 
         for (int i = 0; i <= MaxToolIterations; i++)
         {
@@ -306,12 +314,21 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
             List<MistralToolCall>? toolCalls = null;
             bool anyContent = false;
 
+            // The final round keeps the tools in the request but can't call them, so the turn always ends with an answer
+            MistralChatRequest request = new()
+            {
+                Messages = messages,
+                Functions = tools,
+                ReasoningEffort = MistralReasoningEffort.High,
+                ToolChoice = finalRound ? MistralToolChoice.None : MistralToolChoice.Auto
+            };
+
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                await foreach(MistralStreamChunk chunk in mistralClient.StreamAsync(new MistralChatRequest { Messages = messages, Functions = tools, ReasoningEffort = MistralReasoningEffort.High }, modelOverride, cancellationToken))
+                await foreach (MistralStreamChunk chunk in mistralClient.StreamAsync(request, modelOverride, cancellationToken))
                 {
                     if (chunk.Reasoning != null)
-                        await hubContext.Clients.Client(connectionId).ChatReasoningChunk(chunk.Reasoning!);
+                        await hubContext.Clients.Client(connectionId).ChatReasoningChunk(chunk.Reasoning);
 
                     if (chunk.Content != null)
                     {
@@ -324,19 +341,27 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
                         await chatService.UpdateLastContextTokensAsync(Guid.Parse(chatId), promptTokens);
 
                     // Every round re-sends the whole conversation, so this adds up to what Mistral bills for the turn
-                    if (chunk.PromptTokens is int roundPromptTokens) stats.PromptTokens += roundPromptTokens;
-                    if (chunk.CompletionTokens is int roundCompletionTokens) stats.CompletionTokens += roundCompletionTokens;
+                    if (chunk.PromptTokens is int roundPromptTokens)
+                    {
+                        stats.PromptTokens += roundPromptTokens;
+                        firstRoundPromptTokens ??= roundPromptTokens;
+                        lastRoundPromptTokens = roundPromptTokens;
+                    }
+
+                    if (chunk.CompletionTokens is int roundCompletionTokens)
+                        stats.CompletionTokens += roundCompletionTokens;
 
                     if (chunk.ToolCalls != null)
                         toolCalls = chunk.ToolCalls;
                 }
 
-                if (anyContent || toolCalls != null) break;
+                if (anyContent || toolCalls != null)
+                    break;
 
                 logger.Warning("Chat {ChatId} got an empty response on iteration {Iteration}, retrying once", chatId, i);
             }
 
-            if (toolCalls == null || i == MaxToolIterations)
+            if (toolCalls == null || finalRound)
             {
                 stats.FinalRound = roundStopwatch.Elapsed;
                 yield break;
@@ -353,18 +378,20 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
                 }).ToArray()
             });
 
+            // Select runs each lambda in order before the tasks are awaited, so counting down here is safe
             string[] results = await Task.WhenAll(toolCalls.Select(tc =>
             {
-                int count = toolCallCounts[tc.Name] = toolCallCounts.GetValueOrDefault(tc.Name) + 1;
-                if (count > MaxCallsPerTool)
-                    return Task.FromResult($"Error: {tc.Name} has already been called {MaxCallsPerTool} times this turn. Stop using this tool and answer with what you have, or try a different tool.");
-
                 if (!executedToolCalls.Add($"{tc.Name}:{NormalizeToolArguments(tc.Arguments)}"))
                 {
                     logger.Information("Chat {ChatId} repeated identical {Tool} call, skipped", chatId, tc.Name);
                     return Task.FromResult($"You already called {tc.Name} with these exact arguments this turn — the result is above and would be identical. Don't repeat it: use a substantially different query, a different tool, or answer with what you have.");
                 }
 
+                // Only reached when one round asks for more calls than are left
+                if (toolCallsLeft <= 0)
+                    return Task.FromResult("Error: no tool calls left this turn. Answer with what you have.");
+
+                toolCallsLeft--;
                 return toolExecutor.ExecuteAsync(tc, message, toolContext, cancellationToken);
             }));
 
@@ -373,9 +400,21 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
 
             for (int j = 0; j < toolCalls.Count; j++)
                 messages.Add(new { role = "tool", tool_call_id = toolCalls[j].Id, content = results[j] });
-            
-            if (i == MaxToolIterations - 1)
-                messages.Add(new { role = "system", content = "You've reached the maximum number of tool calls for this turn. Provide your best answer now based on the information gathered so far."});
+
+            // The last request's prompt doesn't hold this round's results yet, so add them as estimated tokens (~3 characters each)
+            int grownTokens = lastRoundPromptTokens - (firstRoundPromptTokens ?? lastRoundPromptTokens) + results.Sum(r => r.Length) / 3;
+            stats.LimitHit = 
+                i + 1 == MaxToolIterations ? "rounds" :
+                toolCallsLeft <= 0 ? "tool calls" :
+                grownTokens > MaxTurnGrowthTokens ? "context" : null;
+
+            if (stats.LimitHit != null)
+            {
+                finalRound = true;
+                logger.Warning("Chat {ChatId} hit the {Limit} limit after {Rounds} rounds and {ToolCalls} tool calls, answering without tools",
+                    chatId, stats.LimitHit, stats.Rounds, stats.ToolCalls);
+                messages.Add(new { role = "system", content = "You can't use tools anymore this turn. Answer now with what you've found. If the question needs more than you could check, say briefly what is missing: the user can ask you to continue." });
+            }
         }
     }
 

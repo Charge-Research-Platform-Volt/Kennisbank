@@ -2,17 +2,18 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Net;
 using System.Net.Http.Headers;
 using KnowledgeBank.Services.Background;
 using KnowledgeBank.Utils;
-using DotNetEnv;
 
 namespace KnowledgeBank.Services.AI;
 
 public enum MistralReasoningEffort { Default, None, High }
 public enum MistralCapability { CodeInterpreter, WebSearch, PremiumWebSearch, ImageGeneration }
 public enum MistralResponseFormat { Text, Json, JsonSchema }
+public enum MistralToolChoice { Auto, None }
 public record MistralToolCall(string Id, string Name, string Arguments);
 public record MistralCompletion(string? Content, List<MistralToolCall>? ToolCalls, int? PromptTokens = null)
 {
@@ -45,6 +46,8 @@ public class MistralChatRequest
     public float Temperature { get; init; } = 0.2f;
     public MistralReasoningEffort ReasoningEffort { get; init; }
     public MistralFunction[]? Functions { get; init; }
+    /// <summary> None keeps the tools in the request (the history holds tool calls, and the prompt cache stays valid) but forbids calling them </summary>
+    public MistralToolChoice ToolChoice { get; init; }
     public MistralCapability[]? Capabilities { get; init; }
     public MistralResponseFormat ResponseFormat { get; init; } = MistralResponseFormat.Text;
     public int? MaxTokens {get; init; }
@@ -74,6 +77,9 @@ public class MistralHttpClient
     private readonly RequestTokenLimiter smallRateLimiter;
     private readonly RequestTokenLimiter largeRateLimiter;
     private readonly RollingWindowLimiter ocrPageLimiter;
+
+    // Null fields are left out of the request body: Mistral then uses its default, and some fields (tool_choice) don't accept null
+    private static readonly JsonSerializerOptions BodyOptions = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     public MistralHttpClient(EnvironmentConfig environmentConfig, MistralStatusService mistralStatusService, UsageMetrics usageMetrics)
     {
@@ -113,7 +119,7 @@ public class MistralHttpClient
     {
         string effectiveModel = modelOverride ?? largeModelName;
         Stopwatch stopwatch = Stopwatch.StartNew();
-        string body = JsonSerializer.Serialize(BuildBody(request, modelOverride: modelOverride));
+        string body = JsonSerializer.Serialize(BuildBody(request, modelOverride: modelOverride), BodyOptions);
 
         RequestTokenLimiter limiter = GetLimiter(effectiveModel);
         Stopwatch limiterWait = Stopwatch.StartNew();
@@ -179,7 +185,7 @@ public class MistralHttpClient
     {
         string effectiveModel = modelOverride ?? largeModelName;
         Stopwatch stopwatch = Stopwatch.StartNew();
-        string body = JsonSerializer.Serialize(BuildBody(request, stream: true, modelOverride: modelOverride));
+        string body = JsonSerializer.Serialize(BuildBody(request, stream: true, modelOverride: modelOverride), BodyOptions);
 
         RequestTokenLimiter limiter = GetLimiter(effectiveModel);
         Stopwatch limiterWait = Stopwatch.StartNew();
@@ -596,6 +602,7 @@ public class MistralHttpClient
             reasoning_effort = request.ReasoningEffort == MistralReasoningEffort.Default ? null : EffortToString(request.ReasoningEffort),
             stream,
             tools = tools.Count > 0 ? tools.ToArray() : null,
+            tool_choice = request.ToolChoice == MistralToolChoice.None ? "none" : null,
             response_format = request.ResponseFormat switch
             {
                 MistralResponseFormat.Json => (object)new { type = "json_object" },

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using WireMock.Matchers;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
 using WireMock.Server;
@@ -11,7 +12,7 @@ namespace KnowledgeBank.IntegrationTests.Infrastructure;
 /// <summary>
 /// Local stand-in for the OpenAI-compatible embeddings API and the Mistral API, so tests never
 /// reach a real (paid) service. Embeddings are deterministic: the same text always gets the same vector.
-/// Mistral has no routes on purpose; any call to it fails with a 404.
+/// Mistral has no routes on purpose; any call to it fails with a 404, except scripted chats (see ScriptChat).
 /// Also answers the one Headscale lookup that deleting a user makes, and stands in for Gotenberg's
 /// Word-to-PDF conversion.
 /// </summary>
@@ -104,6 +105,59 @@ public sealed class FakeAiServer : IDisposable
 
     public void StopFailing(string marker) => failMarkers.TryRemove(marker, out _);
 
+    /// <summary>
+    /// Scripted Mistral chat for tests of the chat's tool loop. Only chat requests whose body contains
+    /// <paramref name="marker"/> are answered, so every other Mistral call still gets a 404. While tools may be called,
+    /// each request gets <paramref name="toolCallsPerRound"/> get_item_details calls whose arguments differ every time,
+    /// so the duplicate guard doesn't skip them. A request with tool_choice "none" gets <see cref="ScriptedChat.FinalAnswer"/>.
+    /// The reported prompt tokens grow by <paramref name="promptTokensGrowthPerRound"/> each round.
+    /// </summary>
+    public ScriptedChat ScriptChat(string marker, int toolCallsPerRound = 1, int promptTokensGrowthPerRound = 0)
+    {
+        ScriptedChat chat = new();
+
+        server
+            .Given(Request.Create().WithPath("/mistral/chat/completions").UsingPost().WithBody(new WildcardMatcher($"*{marker}*")))
+            .RespondWith(Response.Create().WithCallback(request =>
+            {
+                int round;
+                lock (chat.Requests)
+                {
+                    chat.Requests.Add(request.Body!);
+                    round = chat.Requests.Count - 1;
+                }
+
+                bool toolsAllowed = !request.Body!.Contains("\"tool_choice\":\"none\"");
+                object delta = toolsAllowed
+                    ? new
+                    {
+                        tool_calls = Enumerable.Range(0, toolCallsPerRound).Select(i => new
+                        {
+                            index = i,
+                            id = $"call-{round}-{i}",
+                            function = new { name = "get_item_details", arguments = $$"""{"id":"not-a-guid-{{round}}-{{i}}"}""" }
+                        })
+                    }
+                    : new { content = ScriptedChat.FinalAnswer };
+
+                string chunk = JsonSerializer.Serialize(new
+                {
+                    choices = new[] { new { delta, finish_reason = toolsAllowed ? "tool_calls" : "stop" } },
+                    // total_tokens stays tiny: the rate limiter counts it, and the tests allow only 1000 tokens a minute
+                    usage = new { prompt_tokens = 1000 + round * promptTokensGrowthPerRound, completion_tokens = 1, total_tokens = 1 }
+                });
+
+                return new WireMock.ResponseMessage
+                {
+                    StatusCode = 200,
+                    Headers = new Dictionary<string, WireMock.Types.WireMockList<string>> { ["Content-Type"] = new("text/event-stream") },
+                    BodyData = Body($"data: {chunk}\n\ndata: [DONE]\n\n")
+                };
+            }));
+
+        return chat;
+    }
+
     /// <summary>Deterministic unit vector derived from the text.</summary>
     public static float[] VectorFor(string text)
     {
@@ -138,4 +192,12 @@ public sealed class FakeAiServer : IDisposable
     };
 
     public void Dispose() => server.Stop();
+}
+
+/// <summary>The request bodies a scripted chat received, in order</summary>
+public sealed class ScriptedChat
+{
+    public const string FinalAnswer = "Final answer from the scripted chat";
+
+    public List<string> Requests { get; } = [];
 }

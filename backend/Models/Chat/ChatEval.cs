@@ -37,6 +37,7 @@ public class ChatEvalTurnResult
     public int Citations { get; set; }
     public List<string> UnsupportedCitations { get; set; } = [];
     public List<string> ToolResults { get; set; } = [];
+    public string? LimitHit { get; set; }
 }
 
 public class ChatEvalRunSummaryDto
