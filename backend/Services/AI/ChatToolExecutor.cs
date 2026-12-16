@@ -29,6 +29,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
     private const int ElsewhereTokenBudget = 5_000;
     private const int BrowseElsewhereLimit = 10;
     private const string LibraryOff = "library search is switched off for this chat";
+    // With library search off, each project search tells the chat UI which library items outside the project match:
+    // any relevant ones when the project had nothing, otherwise only ones about as relevant as the project's best hit
+    private const int LibraryHintLimit = 3;
+    private const float LibraryHintMargin = 0.05f;
 
     /// <summary>
     /// Which resources a chat may reach. Outside a project chat: all of them. In a project chat with library search on:
@@ -203,9 +207,6 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         Guid[]? projectItems = context.ProjectId is Guid id ? await projectService.GetTreeItemIdsAsync(id) : null;
         bool projectOnly = projectItems != null && !context.IncludeLibrary;
 
-        // An empty id filter means no filter at all, which a project-only search must never fall back to
-        if (projectOnly && projectItems!.Length == 0) return "This project has no library items yet.";
-
         logger.Debug("LLM searching for: {Query} (type={Type}, limit={Limit})", query, typeFilter ?? "any", limit);
         await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_library", $"Searching: {query}");
 
@@ -216,7 +217,19 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
             return await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, null, null, SearchResultTokenBudget);
 
         if (projectOnly)
-            return await SearchAndFormatAsync(libraryService, query, embedding, limit, typeFilter, projectItems, null, SearchResultTokenBudget);
+        {
+            // An empty id filter means no filter at all, which a project-only search must never fall back to
+            List<LibraryItemWithChunks> found = projectItems!.Length == 0 ? [] :
+                await libraryService.SearchContentAsync(query, limit, projectItems, typeFilter, crop: false, queryEmbedding: embedding);
+            float? projectBest = found.Where(r => r.Score >= RelevanceThreshold).Select(r => (float?)r.Score).Max();
+
+            List<LibraryItemWithChunks> elsewhereLib = await libraryService.SearchContentAsync(query, LibraryHintLimit, null, typeFilter, projectItems, chunksPerParent: 1, queryEmbedding: embedding);
+            await hubContext.Clients.Client(context.ConnectionId).ChatLibraryHint(projectBest != null, PickLibraryHints(elsewhereLib, projectBest));
+
+            return projectItems.Length == 0
+                ? "This project has no library items yet."
+                : await FormatWithTextsAsync(libraryService, found, SearchResultTokenBudget);
+        }
 
         if (projectItems.Length == 0)
         {
@@ -233,13 +246,26 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
     }
 
     private static async Task<string> SearchAndFormatAsync(LibraryService libraryService, string query, float[] embedding, int limit, string? typeFilter, Guid[]? onlyIds, Guid[]? excludeIds, int tokenBudget)
+        => await FormatWithTextsAsync(libraryService, await libraryService.SearchContentAsync(query, limit, onlyIds, typeFilter, excludeIds, crop: false, queryEmbedding: embedding), tokenBudget);
+
+    private static async Task<string> FormatWithTextsAsync(LibraryService libraryService, List<LibraryItemWithChunks> results, int tokenBudget)
     {
-        List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, limit, onlyIds, typeFilter, excludeIds, crop: false, queryEmbedding: embedding);
         Dictionary<Guid, ResourceText> texts = await libraryService.GetResourceTextsAsync(results
             .Where(r => r.Score >= RelevanceThreshold && r.MatchedChunks.Any(c => c.StartChar != null))
             .Select(r => r.Item.Id));
 
         return FormatSearchResults(results, texts, tokenBudget);
+    }
+
+    /// <summary>
+    /// Which library matches outside the project to offer: any relevant one when the project had nothing relevant,
+    /// otherwise only ones about as relevant as the project's best hit. The mdoel isn't told about them; the chat UI
+    /// shows them, so the offer doesn't depend on the model passing it on
+    /// </summary>
+    internal static LibraryHintItem[] PickLibraryHints(IEnumerable<LibraryItemWithChunks> elsewhere, float? projectBest)
+    {
+        float minScore = projectBest is float best ? Math.Max(best - LibraryHintMargin, RelevanceThreshold) : RelevanceThreshold;
+        return [.. elsewhere.Where(r => r.Score >= minScore).Select(r => new LibraryHintItem(r.Item.Id, r.Item.Name, r.Item.Type))];
     }
 
     private async Task<string> HandleBrowseLibraryAsync(LibraryService libraryService, TaxonomySearchIndexService taxonomySearchIndexService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)

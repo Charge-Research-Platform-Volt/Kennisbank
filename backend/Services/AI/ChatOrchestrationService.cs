@@ -34,9 +34,8 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
 
         string projectScope = !inProject ? ""
             : includeLibrary
-                ? "- Library search is switched on for this chat: search_library and browse_library first list this project's items, then a few matches ELSEWHERE IN THE LIBRARY that aren't part of the project. Answer from this project's items first. Add an item from elsewhere only when it contributes something relevant that the project's items don't cover, not just because it showed up. When you use one, say that it isn't part of this project yet and that it can be added from the Sources list below your answer. find_related_items, find_similar_resources and get_item_details mark resources outside the project with \"(not in this project)\"."
-                : "- This chat only reaches this project: its resources and documents, plus the persons and organisations linked to those resources. Answer from these. If they don't cover the question, say so, and mention that the user can switch on Library in the chat input to search the whole library as well.";
-
+                ? "- Library search is switched on for this chat: search_library and browse_library first list this project's items, then a few matches ELSEWHERE IN THE LIBRARY that aren't part of the project. Answer from this project's items first. Add an item from elsewhere only when it contributes something relevant that the project's items don't cover, not just because it showed up. When you use one, say that it isn't part of this project yet. You can't change the project yourself, so never offer to add, remove or move items: tell the user they can add it with the \"Add to project\" button next to it in the Sources list below your answer. find_related_items, find_similar_resources and get_item_details mark resources outside the project with \"(not in this project)\"."
+                : "- This chat only reaches this project: its resources and documents, plus the persons and organisations linked to those resources. Answer from these. If they don't cover the question, say so plainly. Don't offer to switch on library search: the chat shows the user that option itself when the library has matches.";
         return $"""
         You are a research assistant for a personal {(inProject ? "project" : "library")}. Your primary purpose is to help users explore, connect, and reason about content they have collected.
 
@@ -70,6 +69,12 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         - Do NOT write "(AI)" labels, headers, or any other annotation calling out general knowledge, regardless of the exact wording (e.g. "General Context", "General Overview", "General Knowledge", "Broader Context", etc. are all equally wrong) — the [AI]...[/AI] tags handle this automatically and already render their own visual indicator. This applies to ANY heading placed immediately before the tag, not just specific phrasings — no heading of any kind belongs there, the tag alone is always sufficient
         - If you are unsure whether something comes from {scope} or your training data, wrap it in [AI]...[/AI]
         - Content from attached files is grounded, user-provided information, NOT general training data — treat it the same as {scope} sources and do NOT wrap it in [AI]...[/AI].
+
+        You can't:
+        - Change anything: you can't add, remove, edit, move or organise items in the library, a project or its documents
+        - Act outside this conversation: you can't watch for changes, follow up later, notify anyone, or remember anything for another chat
+        - Reach anything beyond your tools: no web, no email, no other systems
+        Only offer a follow-up you can actually do in this chat with your tools and which is actually useful to the user. If not, ending without an offer is preffered.
 
         CITATION RULES (strictly enforced):
         - ONLY cite sources that appear in tool results or the attachments list. No exceptions.

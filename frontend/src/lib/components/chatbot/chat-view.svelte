@@ -11,7 +11,8 @@
 	import { api } from '#lib/api.js';
 	import { toast } from 'svelte-sonner';
 	import type { ISubscription } from '@microsoft/signalr';
-	import { onHubEvent, type HubConnectionContext } from '#lib/state/hub-connection.svelte.js';
+	import { onHubEvent, type HubConnectionContext, type LibraryHintItem } from '#lib/state/hub-connection.svelte.js';
+	import LibraryHint from '#lib/components/chatbot/LibraryHint.svelte';
 	import ChatInput from '#lib/components/chatbot/chat-input.svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import ChatMessage from '#lib/components/chatbot/ChatMessage.svelte';
@@ -42,6 +43,8 @@
 		resolvedSources?: Map<string, ResolvedSource>;
 		reasoning?: string;
 		createdOn?: string;
+		/** Project chats with library search off: library matches outside the project, from this answer's searches */
+		libraryHint?: { projectHadHits: boolean; items: LibraryHintItem[] };
 	};
 
 	const hub = getContext<HubConnectionContext>('hubConnection');
@@ -509,6 +512,33 @@
 			m.id === id ? { ...m, reasoning: m.reasoning ? m.reasoning + separator + text : text } : m
 		);
 	});
+
+	const maxLibraryHints = 5;
+	
+	onHubEvent(hub, 'ChatLibraryHint', (projectHadHits, items) => {
+		if (!streamingAssistantId) return;
+
+		// One answer can search several times: the project had hits if any search found some
+		const id = streamingAssistantId;
+		messages = messages.map((m) => {
+			if (m.id !== id) return m;
+			const known = m.libraryHint?.items ?? [];
+			const added = items.filter((i) => !known.some((k) => k.id === i.id));
+
+			return {
+				...m,
+				libraryHint: {
+					projectHadHits: (m.libraryHint?.projectHadHits ?? false) || projectHadHits,
+					items: [...known, ...added].slice(0, maxLibraryHints)
+				}
+			};
+		});
+	});
+
+	function searchLibraryToo(question: string) {
+		includeLibrary = true;
+		stream(question);
+	}
 </script>
 
 <div class="flex h-full flex-col">
@@ -523,7 +553,7 @@
 				<span class="status-spinner"></span>
 			</div>
 
-			{#each messages as msg (msg.id)}
+			{#each messages as msg, i (msg.id)}
 				{#if msg.messageRole === 'User'}
 					<div
 						bind:this={userMessageRef}
@@ -575,6 +605,16 @@
 									{addedToProject}
 								/>
 							</div>
+						{/if}
+
+						{#if msg.libraryHint && msg.content !== '' && !includeLibrary && !(loading && i === messages.length - 1) && (!msg.libraryHint.projectHadHits || msg.libraryHint.items.length > 0)}
+							{@const question = messages[i - 1]?.messageRole == 'User' ? messages[i - 1].content : null}
+							<LibraryHint
+								projectHadHits={msg.libraryHint.projectHadHits}
+								items={msg.libraryHint.items}
+								disabled={loading}
+								onSearch={question ? () => searchLibraryToo(question) : undefined}
+							/>
 						{/if}
 					</div>
 				{/if}

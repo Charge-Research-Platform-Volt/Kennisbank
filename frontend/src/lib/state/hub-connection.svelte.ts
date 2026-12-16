@@ -5,11 +5,14 @@ import type { MistralStatus } from './mistral-status.svelte';
 
 export type HubConnectionContext = { readonly connection: HubConnection | null };
 
+export type LibraryHintItem = { id: string; name: string; type: 'resource' | 'person' | 'organisation' };
+
 export type HubClientEvents = {
 	ChatTitleUpdated: (chatId: string) => void;
 	ChatThinking: () => void;
 	ChatReasoningChunk: (text: string) => void;
 	ChatToolStatus: (tool: string, label: string) => void;
+	ChatLibraryHint: (projectHadHits: boolean, items: LibraryHintItem[]) => void;
 	MistralStatusChanged: (status: MistralStatus) => void;
 	EmbeddingStatusChanged: (id: string, status: string) => void;
 };
