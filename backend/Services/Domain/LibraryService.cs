@@ -210,6 +210,69 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
         };
     }
 
+    /// <summary>
+    /// The persons and organisations linked to the given resources, and how: as author, as helping produce it, or as
+    /// what it's about ("subject"). Joined on the library view, so trashed persons and organisations are left out
+    /// </summary>
+    public async Task<List<ResourceLink>> GetResourceLinksAsync(Guid[] resourceIds, CancellationToken ct = default)
+    {
+        if (resourceIds.Length == 0) return [];
+
+        var authors = await db.ResourceAuthorRelations
+            .Where(r => resourceIds.Contains(r.ResourceId))
+            .Join(db.LibraryItems, r => r.AuthorId, i => i.Id, (r, i) => new { r.ResourceId, i.Id, i.Name, i.Type })
+            .ToListAsync(ct);
+        var persons = await db.ResourceRelatedPersonRelations
+            .Where(r => resourceIds.Contains(r.ResourceId))
+            .Join(db.LibraryItems, r => r.PersonId, i => i.Id, (r, i) => new { r.ResourceId, i.Id, i.Name, i.Type, r.Role })
+            .ToListAsync(ct);
+        var organisations = await db.ResourceOrganisationRelations
+            .Where(r => resourceIds.Contains(r.ResourceId))
+            .Join(db.LibraryItems, r => r.OrganisationId, i => i.Id, (r, i) => new { r.ResourceId, i.Id, i.Name, i.Type, r.Role })
+            .ToListAsync(ct);
+
+        return [
+            .. authors.Select(a => new ResourceLink(a.ResourceId, a.Id, a.Name, a.Type, LinkKind.Author)),
+            .. persons.Concat(organisations).Select(l => new ResourceLink(l.ResourceId, l.Id, l.Name, l.Type,
+                string.Equals(l.Role, "subject", StringComparison.OrdinalIgnoreCase) ? LinkKind.Subject : LinkKind.Production, l.Role))
+        ];
+    }
+
+    /// <summary>
+    /// Each person's occupation and the organisations the library links them to
+    /// </summary>
+    public async Task<Dictionary<Guid, PersonProfile>> GetPersonProfilesAsync(IEnumerable<Guid> personIds, CancellationToken ct = default)
+    {
+        Guid[] ids = [.. personIds.Distinct()];
+        if (ids.Length == 0) return [];
+
+        var occupations = await db.Persons.Where(p => ids.Contains(p.Id)).Select(p => new { p.Id, p.Occupation }).ToListAsync(ct);
+        var memberships = await db.PersonOrganisationRelations
+            .Where(r => ids.Contains(r.PersonId))
+            .Join(db.LibraryItems, r => r.OrganisationId, i => i.Id, (r, i) => new { r.PersonId, i.Name })
+            .ToListAsync(ct);
+
+        return occupations.ToDictionary(p => p.Id, p => new PersonProfile(p.Occupation,
+            [.. memberships.Where(m => m.PersonId == p.Id).Select(m => m.Name).Distinct().Order(StringComparer.OrdinalIgnoreCase)]));
+    }
+
+    /// <summary>
+    /// The persons the library links to each organisation, with their role there
+    /// </summary>
+    public async Task<Dictionary<Guid, List<OrganisationMember>>> GetOrganisationMembersAsync(IEnumerable<Guid> organisationIds, CancellationToken ct = default)
+    {
+        Guid[] ids = [.. organisationIds.Distinct()];
+        if (ids.Length == 0) return [];
+
+        var members = await db.PersonOrganisationRelations
+            .Where(r => ids.Contains(r.OrganisationId))
+            .Join(db.LibraryItems, r => r.PersonId, i => i.Id, (r, i) => new { r.OrganisationId, i.Id, i.Name, r.Role })
+            .ToListAsync(ct);
+
+        return members.GroupBy(m => m.OrganisationId)
+            .ToDictionary(g => g.Key, g => g.Select(m => new OrganisationMember(m.Id, m.Name, m.Role)).ToList());
+    }
+
     private static Dictionary<string, object?> BuildFilters(LibraryFilterOptions? options)
     {
         DateTime? minDate = null;

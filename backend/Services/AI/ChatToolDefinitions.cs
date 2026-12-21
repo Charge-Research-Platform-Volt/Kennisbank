@@ -51,6 +51,21 @@ public static class ChatToolDefinitions
         }
     );
 
+    public static readonly MistralFunction FindExperts = new(
+        "find_experts",
+        "Find the people and organisations behind a topic: who wrote about it, helped produce work on it, or has a profile that matches it. For questions like \"who could we invite for a podcast or panel on X?\", \"who are the experts on X?\" or \"which organisations work on X?\". It searches resources on the topic and ranks the people linked to them by how relevant and how recent their work is, with the reasons for each and their top resources. Persons who are only the subject of relevant resources are listed separately: check in the text how they appear before suggesting them as experts. Organisations are listed as a starting point for contact, with the people the library links to them.",
+        new
+        {
+            type = "object",
+            properties = new
+            {
+                topic = new { type = "string", description = "The topic in a few words, e.g. \"heat networks in social housing\"" }
+            },
+            required = new[] { "topic" },
+            additionalProperties = false
+        }
+    );
+
     public static readonly MistralFunction SearchItemContent = new(
         "search_item_content",
         "Search within a specific library item's full indexed content and return up to 8 relevant passages, verbatim. Use this after search_library or get_item_details has identified a relevant item and you need more of it than the search result showed, or to read a hit listed under \"More matches\". Most useful for resources with full document text — persons and organisations have limited indexed content beyond their description.",
@@ -192,7 +207,7 @@ public static class ChatToolDefinitions
         }
     );
 
-    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, SearchItemContent, ReadLibraryItem, BrowseLibrary, ListFacets, FindSimilarResources, SearchAttachmentContent];
+    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, FindExperts, SearchItemContent, ReadLibraryItem, BrowseLibrary, ListFacets, FindSimilarResources, SearchAttachmentContent];
     public static readonly MistralFunction[] ProjectDocuments = [ListProjectDocuments, SearchProjectDocuments, ReadProjectDocument];
     public static readonly MistralFunction[] All = [.. Library, .. ProjectDocuments];
 

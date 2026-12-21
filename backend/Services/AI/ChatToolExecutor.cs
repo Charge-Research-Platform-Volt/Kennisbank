@@ -35,6 +35,15 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
     private const int FacetListLimit = 30;
 
+    // find_experts: how many resources and profiles it searches, and how many of each it lists
+    private const int ExpertResourceLimit = 30;
+    private const int ExpertProfileLimit = 10;
+    private const int ExpertPersonLimit = 15;
+    private const int ExpertOrganisationLimit = 8;
+    private const int ExpertSubjectLimit = 8;
+    private const int ExpertTopWork = 3;
+    private const int ExpertMembersShown = 4;
+
     /// <summary>
     /// Which resources a chat may reach. Outside a project chat: all of them. In a project chat with library search on:
     /// all of them too, but it says which are outside the project. With it off: only the project's own resources.
@@ -80,6 +89,10 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                     scope.ServiceProvider.GetRequiredService<ResourceService>(),
                     scope.ServiceProvider.GetRequiredService<PersonService>(),
                     scope.ServiceProvider.GetRequiredService<OrganisationService>(),
+                    scope.ServiceProvider.GetRequiredService<LibraryService>(),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
+                "find_experts" => await HandleFindExpertsAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
                     args, context, cancellationToken),
@@ -269,7 +282,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
     /// <summary>
     /// Which library matches outside the project to offer: any relevant one when the project had nothing relevant,
-    /// otherwise only ones about as relevant as the project's best hit. The mdoel isn't told about them; the chat UI
+    /// otherwise only ones about as relevant as the project's best hit. The model isn't told about them; the chat UI
     /// shows them, so the offer doesn't depend on the model passing it on
     /// </summary>
     internal static LibraryHintItem[] PickLibraryHints(IEnumerable<LibraryItemWithChunks> elsewhere, float? projectBest)
@@ -760,6 +773,122 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
         return sb.ToString();
     }
+
+    private async Task<string> HandleFindExpertsAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)
+    {
+        string? topic = GetOptionalString(args, "topic")?.Trim();
+        if (string.IsNullOrEmpty(topic))
+            return "Error: missing topic";
+
+        logger.Debug("LLM finding experts on: {Topic}", topic);
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("find_experts", $"Finding experts on {topic}");
+
+        Guid[]? projectItems = context.ProjectId is Guid projectId ? await projectService.GetTreeItemIdsAsync(projectId) : null;
+        ProjectScope scope = projectItems == null ? ProjectScope.WholeLibrary : new ProjectScope([.. projectItems], context.IncludeLibrary);
+        Guid[]? onlyIds = projectItems != null && !context.IncludeLibrary ? projectItems : null;
+
+        // An empty id filter means no filter at all, which a project-only search must never fall back to
+        if (onlyIds is { Length: 0 })
+            return "This project has no library items yet.";
+
+        float[] embedding = await embeddingService.GenerateEmbedding(topic);
+        List<LibraryItemWithChunks> resources = await libraryService.SearchContentAsync(topic, ExpertResourceLimit, onlyIds, "resource", chunksPerParent: 1, queryEmbedding: embedding);
+        List<LibraryItemWithChunks> profiles = await libraryService.SearchContentAsync(topic, ExpertProfileLimit, onlyIds, "person", chunksPerParent: 1, queryEmbedding: embedding);
+
+        List<ExpertRanking.Hit> hits = [.. resources
+            .Where(r => r.Score >= RelevanceThreshold)
+            .Select(r => new ExpertRanking.Hit(r.Item.Id, r.Item.Name, r.Score, r.Item.PublicationDate))];
+        Dictionary<Guid, (string Name, float Score)> profileMatches = profiles
+            .Where(p => p.Score >= RelevanceThreshold)
+            .ToDictionary(p => p.Item.Id, p => (p.Item.Name, p.Score));
+
+        string where = onlyIds != null ? "this project" : projectItems != null ? "this project and the rest of the library" : "the library";
+        if (hits.Count == 0 && profileMatches.Count == 0)
+            return $"No resources or persons in {where} match \"{topic}\".";
+
+        List<ResourceLink> links = await libraryService.GetResourceLinksAsync([.. hits.Select(h => h.ResourceId)], ct);
+        DateTime now = DateTime.UtcNow;
+
+        // Authors and contributors are the experts; persons the resources are only about come separately
+        List<ExpertRanking.Candidate> persons = [.. ExpertRanking.Rank(hits, links.Where(l => l.ItemType == "person" && l.Kind != LinkKind.Subject), now, profileMatches).Take(ExpertPersonLimit)];
+        HashSet<Guid> personIds = [..persons.Select(p => p.Id)];
+        List<ExpertRanking.Candidate> subjects = [.. ExpertRanking.Rank(hits, links.Where(l => l.ItemType == "person" && l.Kind == LinkKind.Subject), now)
+            .Where(s => !personIds.Contains(s.Id)).Take(ExpertSubjectLimit)];
+        List<ExpertRanking.Candidate> organisations = [.. ExpertRanking.Rank(hits, links.Where(l => l.ItemType == "organisation"), now).Take(ExpertOrganisationLimit)];
+
+        Dictionary<Guid, PersonProfile> personProfiles = await libraryService.GetPersonProfilesAsync(personIds, ct);
+        Dictionary<Guid, List<OrganisationMember>> members = await libraryService.GetOrganisationMembersAsync(organisations.Select(o => o.Id), ct);
+
+        StringBuilder sb = new();
+        sb.AppendLine($"Experts on \"{topic}\", from {hits.Count} relevant resources in {where}. Ranked by how relevant and how recent their work is, with the reasons under each.");
+
+        if (persons.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("PERSONS:");
+            for (int i = 0; i < persons.Count; i++)
+            {
+                ExpertRanking.Candidate person = persons[i];
+                string profile = personProfiles.TryGetValue(person.Id, out PersonProfile? p) ? FormatProfile(p) : "";
+                sb.AppendLine($"{i + 1}. {person.Name}{profile} [SRC:{person.Id}]");
+                sb.AppendLine($"   Why: {ExpertRanking.Reasons(person)}");
+                AppendTopWork(sb, person, scope, now);
+            }
+        }
+
+        if (organisations.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("ORGANISATIONS (a starting point for contact):");
+            for (int i = 0; i < organisations.Count; i++)
+            {
+                ExpertRanking.Candidate organisation = organisations[i];
+                sb.AppendLine($"{i + 1}. {organisation.Name} [SRC:{organisation.Id}]");
+                sb.AppendLine($"   Why: {ExpertRanking.Reasons(organisation)}");
+
+                // The persons already suggested above first: they're the likeliest contacts there
+                OrganisationMember[] shown = [.. (members.GetValueOrDefault(organisation.Id) ?? [])
+                    .OrderByDescending(m => personIds.Contains(m.Id))
+                    .ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                    .Take(ExpertMembersShown)];
+                if (shown.Length > 0)
+                    sb.AppendLine($"   People the library links to it: {string.Join(", ", shown.Select(m => m.Role is { Length: > 0 } role ? $"{m.Name} ({role}) [SRC:{m.Id}]" : $"{m.Name} [SRC:{m.Id}]"))}");
+
+                AppendTopWork(sb, organisation, scope, now);
+            }
+        }
+
+        if (subjects.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("ONLY THE SUBJECT OF RELEVANT RESOURCES (the resources are about them; before suggesting one as an expert, check with search_item_content on that resource and their name whether it presents them as one):");
+            foreach (ExpertRanking.Candidate subject in subjects)
+                sb.AppendLine($"- {subject.Name} [SRC:{subject.Id}]: subject of {string.Join("; ", ExpertRanking.TopWork(subject, ExpertTopWork, now).Select(h => FormatWork(h, scope)))}");
+        }
+
+        if (persons.Count == 0 && organisations.Count == 0 && subjects.Count == 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("The relevant resources have no persons or organisations linked to them.");
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FormatProfile(PersonProfile profile)
+    {
+        string[] parts = [.. new[] { profile.Occupation }.OfType<string>().Where(s => s.Length > 0), .. profile.Organisations.Take(3)];
+        return parts.Length > 0 ? $" ({string.Join("; ", parts)})" : "";
+    }
+
+    private static void AppendTopWork(StringBuilder sb, ExpertRanking.Candidate candidate, ProjectScope scope, DateTime now)
+    {
+        foreach (ExpertRanking.Hit hit in ExpertRanking.TopWork(candidate, ExpertTopWork, now))
+            sb.AppendLine($"   - {FormatWork(hit, scope)}");
+    }
+
+    private static string FormatWork(ExpertRanking.Hit hit, ProjectScope scope)
+        => $"{hit.Title} ({hit.PublicationDate?.Year.ToString() ?? "undated"}){scope.Label(hit.ResourceId)} [SRC:{hit.ResourceId}]";
 
     private static void AppendField(StringBuilder sb, string label, string? value)
     {

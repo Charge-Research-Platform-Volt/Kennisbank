@@ -11,6 +11,8 @@ const TOOL_INFO: Record<string, string> = {
 		'Filters resources by regions, types, journals or dates instead of searching on text.',
 	list_facets:
 		'Lists the regions, journals or resource types in the library, with how many resources have each.',
+	find_experts:
+		'Finds the people and organisations behind a topic, ranked by how relevant and recent their work is.',
 	read_library_item: 'Reads the full text of one resource in pieces, by pages or lines.',
 	find_similar_resources: 'Finds resources whose content is similar to a given resource.',
 	search_attachment_content: 'Searches inside a file attached to the chat.'
