@@ -33,6 +33,8 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
     private const int LibraryHintLimit = 3;
     private const float LibraryHintMargin = 0.05f;
 
+    private const int FacetListLimit = 30;
+
     /// <summary>
     /// Which resources a chat may reach. Outside a project chat: all of them. In a project chat with library search on:
     /// all of them too, but it says which are outside the project. With it off: only the project's own resources.
@@ -90,6 +92,11 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
                     args, context),
                 "browse_library" => await HandleBrowseLibraryAsync(
+                    scope.ServiceProvider.GetRequiredService<LibraryService>(),
+                    scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>(),
+                    scope.ServiceProvider.GetRequiredService<ProjectService>(),
+                    args, context, cancellationToken),
+                "list_facets" => await HandleListFacetsAsync(
                     scope.ServiceProvider.GetRequiredService<LibraryService>(),
                     scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
@@ -375,6 +382,80 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
         return sb.ToString();
     }
+
+    private async Task<string> HandleListFacetsAsync(LibraryService libraryService, TaxonomySearchIndexService taxonomySearchIndexService, ProjectService projectService, JsonDocument args, ChatToolContext context, CancellationToken ct)
+    {
+        (LibraryFacet Facet, string TypeTag, string Singular, string Plural)? kind = GetOptionalString(args, "facet") switch
+        {
+            "region" => (LibraryFacet.Region, RegionService.TypeTag, "region", "regions"),
+            "journal" => (LibraryFacet.Journal, JournalService.TypeTag, "journal", "journals"),
+            "resourceType" => (LibraryFacet.ResourceType, ResourceTypeService.TypeTag, "resource type", "resource types"),
+            _ => null
+        };
+        if (kind is not {} k)
+            return "Error: facet must be \"region\", \"journal\" or \"resourceType\"";
+
+        string? query = GetOptionalString(args, "query")?.Trim();
+        if (string.IsNullOrEmpty(query)) query = null;
+
+        logger.Debug("LLM listing {Facet} values, query={Query}", k.Facet, query);
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("list_facets", $"Looking up {k.Plural}");
+
+        // A project chat counts the project's resources; with library search on, the whole library's too
+        Guid[]? projectItems = context.ProjectId is Guid projectId ? await projectService.GetTreeItemIdsAsync(projectId) : null;
+        Dictionary<Guid, int>? inProject = projectItems == null ? null : await libraryService.CountFacetAsync(k.Facet, projectItems, ct);
+        Dictionary<Guid, int>? inLibrary = projectItems != null && !context.IncludeLibrary ? null : await libraryService.CountFacetAsync(k.Facet, ct: ct);
+        Dictionary<Guid, int> main = (inProject ?? inLibrary)!;
+
+        Guid[] ids;
+        int total;
+        if (query != null)
+        {
+            // Matched by name, so values no resource has yet show too: the model then knows the name exists
+            (ids, total) = await taxonomySearchIndexService.SearchAsync(query, k.TypeTag, 1, FacetListLimit);
+        }
+        else
+        {
+            // With library search on, values only used outside the project are listed too, after the project's
+            Dictionary<Guid, int> used = inLibrary ?? main;
+            ids = [.. used.Keys.OrderByDescending(id => main.GetValueOrDefault(id)).ThenByDescending(id => used[id]).Take(FacetListLimit)];
+            total = used.Count;
+        }
+
+        if (ids.Length == 0)
+            return query != null ? $"No {k.Plural} match \"{query}\"."
+                : inLibrary == null ? $"No resources in this project have a {k.Singular} yet."
+                : $"No resources have a {k.Singular} yet.";
+
+        Dictionary<Guid, string> names = await libraryService.GetFacetNamesAsync(k.Facet, ids, ct);
+
+        string where = inProject == null ? "the library" : inLibrary == null ? "this project" : "this project and in the whole library";
+        string shown = total > ids.Length ? $" ({ids.Length} of {total} shown)" : "";
+        string title = char.ToUpperInvariant(k.Plural[0]) + k.Plural[1..];
+
+        StringBuilder sb = new();
+        sb.AppendLine(query != null
+            ? $"{title} whose name matches \"{query}\" (approximate matching), with their number of resources in {where}{shown}:"
+            : $"{title} in {where}, most-used first{shown}:");
+
+        foreach (Guid id in ids)
+        {
+            // The search index can be briefly out of step with the database
+            if (!names.TryGetValue(id, out string? name)) continue;
+
+            string counts = inProject != null && inLibrary != null
+                ? $"{inProject.GetValueOrDefault(id)} in this project, {inLibrary.GetValueOrDefault(id)} in the whole library"
+                : ResourceCount(main.GetValueOrDefault(id));
+            sb.AppendLine($"- {name}: {counts}");
+        }
+
+        sb.AppendLine();
+        sb.Append("Use these exact names in browse_library.");
+
+        return sb.ToString();
+    }
+
+    private static string ResourceCount(int count) => count == 1 ? "1 resource" : $"{count} resources";
 
     private static void AppendBrowseResults(StringBuilder sb, LibraryItem[] items, int totalCount, bool dateFiltered)
     {

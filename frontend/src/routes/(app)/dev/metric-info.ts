@@ -8,7 +8,10 @@ const TOOL_INFO: Record<string, string> = {
 	find_related_items: 'Finds items linked to an item, such as all resources by a person.',
 	search_item_content: 'Searches inside the full text of one specific item for more detail.',
 	browse_library:
-		'Filters resources by tags, regions, types, journals or dates instead of searching on text.',
+		'Filters resources by regions, types, journals or dates instead of searching on text.',
+	list_facets:
+		'Lists the regions, journals or resource types in the library, with how many resources have each.',
+	read_library_item: 'Reads the full text of one resource in pieces, by pages or lines.',
 	find_similar_resources: 'Finds resources whose content is similar to a given resource.',
 	search_attachment_content: 'Searches inside a file attached to the chat.'
 };

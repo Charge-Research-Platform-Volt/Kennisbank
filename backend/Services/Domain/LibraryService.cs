@@ -179,6 +179,37 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
         return (items, totalCount);
     }
 
+    /// <summary>
+    /// How many active resources have each value of a facet, optionally only among the given resources.
+    /// Values no resource has are left out
+    /// </summary>
+    public async Task<Dictionary<Guid, int>> CountFacetAsync(LibraryFacet facet, Guid[]? onlyIds = null, CancellationToken ct = default)
+    {
+        IQueryable<Resource> resources = db.Resources.Where(r => !r.Trashed);
+        if (onlyIds != null) resources = resources.Where(r => onlyIds.Contains(r.Id));
+
+        IQueryable<Guid> values = facet switch
+        {
+            LibraryFacet.Region => db.ResourceRegionRelations.Where(relation => resources.Any(r => r.Id == relation.ResourceId)).Select(relation => relation.RegionId),
+            LibraryFacet.Journal => resources.Where(r => r.JournalId != null).Select(r => r.JournalId!.Value),
+            _ => resources.Where(r => r.TypeId != null).Select(r => r.TypeId!.Value)
+        };
+
+        return await values.GroupBy(v => v).Select(g => new { g.Key, Count = g.Count() }).ToDictionaryAsync(g => g.Key, g => g.Count, ct);
+    }
+
+    public async Task<Dictionary<Guid, string>> GetFacetNamesAsync(LibraryFacet facet, IEnumerable<Guid> ids, CancellationToken ct = default)
+    {
+        Guid[] wanted = [.. ids.Distinct()];
+
+        return facet switch
+        {
+            LibraryFacet.Region => await db.Regions.Where(v => wanted.Contains(v.Id)).ToDictionaryAsync(v => v.Id, v => v.Name, ct),
+            LibraryFacet.Journal => await db.Journals.Where(v => wanted.Contains(v.Id)).ToDictionaryAsync(v => v.Id, v => v.Name, ct),
+            _ => await db.ResourceTypes.Where(v => wanted.Contains(v.Id)).ToDictionaryAsync(v => v.Id, v => v.Name, ct)
+        };
+    }
+
     private static Dictionary<string, object?> BuildFilters(LibraryFilterOptions? options)
     {
         DateTime? minDate = null;

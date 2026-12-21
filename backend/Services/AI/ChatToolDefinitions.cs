@@ -88,7 +88,7 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction BrowseLibrary = new(
         "browse_library",
-        "Browse resources using structured filters — regions, resource types, journals, publication date range — instead of semantic text search. Use this when the user asks for items matching specific facets (e.g. \"reports from 2024\", \"what do we have from the Netherlands?\") rather than a topical question. Facet values are names, not IDs — they are resolved automatically; unresolved names are reported back. Results are newest first. Only matches resources, not people or organisations. In a project chat with library search switched on, the results come in two sections, like search_library.",
+        "Browse resources using structured filters — regions, resource types, journals, publication date range — instead of semantic text search. Use this when the user asks for items matching specific facets (e.g. \"reports from 2024\", \"what do we have from the Netherlands?\") rather than a topical question. Facet values are names, not IDs — they are resolved automatically; unresolved names are reported back; list_facets shows which values exist. Results are newest first. Only matches resources, not people or organisations. In a project chat with library search switched on, the results come in two sections, like search_library.",
         new
         {
             type = "object",
@@ -101,6 +101,22 @@ public static class ChatToolDefinitions
                 pubdateMax = new { type = "string", description = "Latest publication date, e.g. 2024-12-31" },
                 limit = new { type = "integer", description = "Number of results to return (default 20, max 50)" }
             },
+            additionalProperties = false
+        }
+    );
+
+    public static readonly MistralFunction ListFacets = new(
+        "list_facets",
+        "List the regions, journals or resource types in the library, with how many resources have each. Use it for questions about what the library covers (e.g. \"which countries do we have the most on?\", \"which journals do we have?\", \"what kinds of resources are there?\") and to check a value's exact name before browse_library. Without query: the most-used values. With query: the values whose name matches, also those no resource has yet. In a project chat with library search off, it only counts this project's resources; with it on, it gives both counts.",
+        new
+        {
+            type = "object",
+            properties = new
+            {
+                facet = new { type = "string", @enum = new[] { "region", "journal", "resourceType" }, description = "Which values to list" },
+                query = new { type = "string", description = "Part of a name to look for, e.g. \"nether\". Omit to list the most-used values" }
+            },
+            required = new[] { "facet" },
             additionalProperties = false
         }
     );
@@ -176,7 +192,7 @@ public static class ChatToolDefinitions
         }
     );
 
-    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, SearchItemContent, ReadLibraryItem, BrowseLibrary, FindSimilarResources, SearchAttachmentContent];
+    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, SearchItemContent, ReadLibraryItem, BrowseLibrary, ListFacets, FindSimilarResources, SearchAttachmentContent];
     public static readonly MistralFunction[] ProjectDocuments = [ListProjectDocuments, SearchProjectDocuments, ReadProjectDocument];
     public static readonly MistralFunction[] All = [.. Library, .. ProjectDocuments];
 
