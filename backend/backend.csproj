@@ -43,6 +43,8 @@
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.2" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="SignalRSwaggerGen" Version="4.10.0" />
+    <!-- Serilog.Settings.Configuration pulls in System.Text.Json 11.0.0, which has a known vulnerability; remove once it brings 11.0.1 or later itself -->
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
     <PackageReference Include="Swashbuckle.AspNetCore.Annotations" Version="10.3.1" />
     <PackageReference Include="Swashbuckle.AspNetCore.Swagger" Version="10.3.1" />
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerGen" Version="10.3.1" />
