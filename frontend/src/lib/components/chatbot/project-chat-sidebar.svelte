@@ -147,7 +147,13 @@
 			</div>
 		</div>
 		<div class="shrink-0 px-4 pb-4">
-			<ChatInput loading={creating} onSend={startChat} onStop={() => {}} showLibraryToggle bind:includeLibrary />
+			<ChatInput
+				loading={creating}
+				onSend={startChat}
+				onStop={() => {}}
+				showLibraryToggle
+				bind:includeLibrary
+			/>
 			<p class="mt-2 text-center text-xs text-muted-foreground">
 				AI can make mistakes. Verify important information.
 			</p>

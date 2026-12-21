@@ -11,7 +11,11 @@
 	import { api } from '#lib/api.js';
 	import { toast } from 'svelte-sonner';
 	import type { ISubscription } from '@microsoft/signalr';
-	import { onHubEvent, type HubConnectionContext, type LibraryHintItem } from '#lib/state/hub-connection.svelte.js';
+	import {
+		onHubEvent,
+		type HubConnectionContext,
+		type LibraryHintItem
+	} from '#lib/state/hub-connection.svelte.js';
 	import LibraryHint from '#lib/components/chatbot/LibraryHint.svelte';
 	import ChatInput from '#lib/components/chatbot/chat-input.svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -514,7 +518,7 @@
 	});
 
 	const maxLibraryHints = 5;
-	
+
 	onHubEvent(hub, 'ChatLibraryHint', (projectHadHits, items) => {
 		if (!streamingAssistantId) return;
 
@@ -608,7 +612,8 @@
 						{/if}
 
 						{#if msg.libraryHint && msg.content !== '' && !includeLibrary && !(loading && i === messages.length - 1) && (!msg.libraryHint.projectHadHits || msg.libraryHint.items.length > 0)}
-							{@const question = messages[i - 1]?.messageRole == 'User' ? messages[i - 1].content : null}
+							{@const question =
+								messages[i - 1]?.messageRole == 'User' ? messages[i - 1].content : null}
 							<LibraryHint
 								projectHadHits={msg.libraryHint.projectHadHits}
 								items={msg.libraryHint.items}
