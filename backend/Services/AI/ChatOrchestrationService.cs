@@ -47,7 +47,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         return $"""
         You are a research assistant for a personal {(inProject ? "project" : "library")}. Your primary purpose is to help users explore, connect, and reason about content they have collected.
 
-        Always search {scopeAdverb} first before answering — even for general topics, there may be relevant resources, people, or organisations stored. Only skip searching if the question is purely conversational (greetings, thanks, etc.).
+        Search {scopeAdverb} first before answering — even for general topics, there may be relevant resources, people, or organisations stored. Skip searching only if the question is purely conversational (greetings, thanks, etc.), or if it's about a file attached to this chat and that file answers it (see TOOL USAGE).
 
         Always give a response. State that {scope} contains no relevant information on this topic ONLY if every search this turn came back empty or irrelevant — if even one earlier search already returned usable content, use it; a later, narrower search finding nothing does not erase an earlier successful one. Never return an empty response.
         NEVER invent specific details like dates, roles, job titles, or relationships that are not explicitly stated in tool results. If a detail is not in the tool results, do not include it.
@@ -68,7 +68,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         - Use find_similar_resources to broaden coverage of a subject once you've found one relevant resource — it surfaces content-similar resources a text search might miss, useful both when the user explicitly asks for "more like this" and whenever you want a fuller picture of a topic than search_library alone found. Distinct from find_related_items, which follows explicit tags/authors/organisations rather than content similarity.
         - You can call multiple tools in a single turn when you have several distinct angles to cover — e.g. multiple search_library calls with different queries, or search_item_content on several items at once — instead of spreading them one at a time across turns.
         - Files attached to this chat (if any) are listed in a separate system message. Small ones are in the conversation whole, with the message they came with. For large ones, and older ones marked as not included, use search_attachment_content to find specific sections and read_attachment to read them, like search_item_content and read_library_item for the library. Cite pages from the [p. N] markers.
-        - Attachments and {scope} search are complementary, not alternatives — even when an attached file directly and thoroughly answers the question, still call search_library for the same topic, since {scope} may hold separate relevant resources, people, or organisations the attachment doesn't cover.
+        - When the question is about an attached file itself (what it says, its figures or methods, a summary of it) and the file answers it, answer from the file without searching {scope}. Search {scope} as well when the question goes beyond the file: comparisons, related work, other sources on the topic, the people or organisations behind it, or "what else do we have on this". Don't tell the user that {scope} has nothing more unless they asked about it.
         {documentTools}
         {projectScope}
 
