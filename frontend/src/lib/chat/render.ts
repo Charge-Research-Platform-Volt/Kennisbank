@@ -153,10 +153,12 @@ export function render(content: string, resolvedSources?: Map<string, ResolvedSo
 		}
 	);
 
-	// Citations often land immediately before the sentence's terminal period, wherever the
-	// model happened to place the marker in its own text — move a run of one or more
-	// consecutive citations to after the period instead, matching normal citation style.
-	processed = processed.replace(/((?:\[\d+\]\([^)]+\)|\[\[BADGE:\d+:[0-9a-f-]+\]\])+)\./gi, '.$1');
+	// Citations sit right against the word before them, and after the punctuation that follows them, as in normal
+	// citation style: "fact [1], more" becomes "fact,[1] more". A run of marks like "..." moves as a whole; a closing
+	// parenthesis isn't punctuation here, so a citation inside parentheses stays inside them. Only spaces and tabs
+	// are dropped, so a citation on a line of its own isn't pulled onto the line above
+	processed = processed.replace(/(\S)[ \t]+((?:\[\d+\]\([^)]+\)|\[\[BADGE:\d+:[0-9a-f-]+\]\])+)/gi, '$1$2');
+	processed = processed.replace(/((?:\[\d+\]\([^)]+\)|\[\[BADGE:\d+:[0-9a-f-]+\]\])+)([.,;:!?]+)/gi, '$2$1');
 
 	processed = attachLooseCitations(processed);
 

@@ -62,7 +62,7 @@ describe('render: citations', () => {
 	});
 
 	it('treats a bare UUID as a citation', () => {
-		expect(render(`As shown in ${U1}.`)).toBe(`<p>As shown in .${badge(1, U1)}</p>\n`);
+		expect(render(`As shown in ${U1}.`)).toBe(`<p>As shown in.${badge(1, U1)}</p>\n`);
 	});
 
 	it('treats a bare UUID in parentheses as a citation', () => {
@@ -83,6 +83,28 @@ describe('render: citations', () => {
 	it('moves citations from before the period to after it', () => {
 		expect(render(`Fact one[SRC:${U1}][SRC:${U2}]. Fact two.`)).toBe(
 			`<p>Fact one.${badge(1, U1)}${badge(2, U2)} Fact two.</p>\n`
+		);
+	});
+
+	it('drops the space before citations it moves past the period', () => {
+		expect(render(`Eight GPUs (p. 7) [ATTACH:${U1}]. Fact two.`)).toBe(
+			`<p>Eight GPUs (p. 7).${badge(1, U1)} Fact two.</p>\n`
+		);
+	});
+
+	it.each([',', ';', ':', '?', '!'])('moves citations past a following %s too', (mark) => {
+		expect(render(`Fact one [SRC:${U1}]${mark} fact two`)).toBe(
+			`<p>Fact one${mark}${badge(1, U1)} fact two</p>\n`
+		);
+	});
+
+	it('moves citations past a run of marks as a whole', () => {
+		expect(render(`And so on [SRC:${U1}]... Next.`)).toBe(`<p>And so on...${badge(1, U1)} Next.</p>\n`);
+	});
+
+	it('leaves citations before a closing parenthesis where they are', () => {
+		expect(render(`Some fact (see the report [SRC:${U1}]) and more.`)).toBe(
+			`<p>Some fact (see the report${badge(1, U1)}) and more.</p>\n`
 		);
 	});
 
