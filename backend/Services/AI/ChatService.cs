@@ -31,21 +31,21 @@ public class ChatService(DatabaseContext db, ProjectService projectService)
     public async Task<Chats?> GetByIdAsync(Guid id)
         => await db.Chats.FirstOrDefaultAsync(c => c.Id == id);
 
-    public async Task<(Messages[] Items, bool HasMore)> GetMessagesAsync(Guid chatId, DateTime? before = null, int limit = 50)
+    public async Task<(Message[] Items, bool HasMore)> GetMessagesAsync(Guid chatId, DateTime? before = null, int limit = 50)
     {
-        IQueryable<Messages> query = db.Messages.Where(m => m.ChatId == chatId);
+        IQueryable<Message> query = db.Messages.Where(m => m.ChatId == chatId);
         if (before != null)
             query = query.Where(m => m.CreatedOn < before);
 
-        Messages[] page = await query.OrderByDescending(m => m.CreatedOn).Take(limit + 1).ToArrayAsync();
+        Message[] page = await query.OrderByDescending(m => m.CreatedOn).Take(limit + 1).ToArrayAsync();
 
         bool hasMore = page.Length > limit;
-        Messages[] items = page.Take(limit).OrderBy(m => m.CreatedOn).ToArray();
+        Message[] items = page.Take(limit).OrderBy(m => m.CreatedOn).ToArray();
 
         return (items, hasMore);
     }
 
-    public async Task<Messages[]> GetMessagesForContextAsync(Guid chatId, DateTime? after)
+    public async Task<Message[]> GetMessagesForContextAsync(Guid chatId, DateTime? after)
         => await db.Messages
             .Where(m => m.ChatId == chatId && (after == null || m.CreatedOn > after))
             .OrderBy(m => m.CreatedOn)
@@ -100,7 +100,7 @@ public class ChatService(DatabaseContext db, ProjectService projectService)
     public async Task<Guid> CreateMessageAsync(MessagesCreateDto dto)
     {
         Guid id = Guid.NewGuid();
-        await db.Messages.AddAsync(new Messages
+        await db.Messages.AddAsync(new Message
         {
             Id = id,
             ChatId = dto.ChatId,
@@ -125,7 +125,7 @@ public class ChatService(DatabaseContext db, ProjectService projectService)
     {
         if (attachmentIds.Count == 0) return;
 
-        List<MessageAttachments> attachments = await db.MessageAttachments.Where(a => a.ChatId == chatId && attachmentIds.Contains(a.Id) && a.MessageId == null).ToListAsync();
+        List<MessageAttachment> attachments = await db.MessageAttachments.Where(a => a.ChatId == chatId && attachmentIds.Contains(a.Id) && a.MessageId == null).ToListAsync();
 
         foreach (var attachment in attachments)
             attachment.MessageId = messageId;
@@ -133,15 +133,15 @@ public class ChatService(DatabaseContext db, ProjectService projectService)
         await db.SaveChangesAsync();
     }
 
-    public async Task<List<MessageAttachments>> GetAttachmentsForMessageAsync(Guid messageId)
+    public async Task<List<MessageAttachment>> GetAttachmentsForMessageAsync(Guid messageId)
         => await db.MessageAttachments.Where(a => a.MessageId == messageId).ToListAsync();
 
-    public async Task<List<MessageAttachments>> GetAttachmentsForChatAsync(Guid chatId, bool activeOnly = false)
+    public async Task<List<MessageAttachment>> GetAttachmentsForChatAsync(Guid chatId, bool activeOnly = false)
         => await db.MessageAttachments
             .Where(a => a.ChatId == chatId && (!activeOnly || !a.Detached))
             .OrderBy(a => a.CreatedOn)
             .ToListAsync();
 
-    public async Task<MessageAttachments?> GetAttachmentByIdAsync(Guid id)
+    public async Task<MessageAttachment?> GetAttachmentByIdAsync(Guid id)
         => await db.MessageAttachments.FirstOrDefaultAsync(a => a.Id == id);
 }

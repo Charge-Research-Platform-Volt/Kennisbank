@@ -13,7 +13,7 @@ namespace KnowledgeBank.Models;
 /// within chat conversations. Each message is associated with a specific chat through the ChatId foreign key.
 /// </remarks>
 [Table("messages")]
-public class Messages
+public class Message
 {
     [Column("id")]
     [Key]

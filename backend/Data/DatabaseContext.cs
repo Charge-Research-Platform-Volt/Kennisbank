@@ -24,8 +24,8 @@ namespace KnowledgeBank.Data
         public DbSet<Journal> Journals { get; set; }
         public DbSet<ResourceType> ResourceTypes { get; set; }
         public DbSet<Chats> Chats { get; set; }
-        public DbSet<Messages> Messages { get; set; }
-        public DbSet<MessageAttachments> MessageAttachments { get; set; }
+        public DbSet<Message> Messages { get; set; }
+        public DbSet<MessageAttachment> MessageAttachments { get; set; }
 
         public DbSet<ResourceAuthorRelation> ResourceAuthorRelations { get; set; }
         public DbSet<ResourceRelatedPersonRelation> ResourceRelatedPersonRelations { get; set; }
@@ -198,7 +198,7 @@ namespace KnowledgeBank.Data
                 .HasKey(c => c.Id);
 
             // Configure Message entity
-            modelBuilder.Entity<Messages>(entity =>
+            modelBuilder.Entity<Message>(entity =>
              {
                  entity.HasKey(e => e.Id);
 
@@ -209,7 +209,7 @@ namespace KnowledgeBank.Data
                        .OnDelete(DeleteBehavior.Cascade);
              });
 
-            modelBuilder.Entity<MessageAttachments>(entity =>
+            modelBuilder.Entity<MessageAttachment>(entity =>
             {
                 entity.HasKey(e => e.Id);
 

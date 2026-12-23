@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Meilisearch;
 using Meilisearch.QueryParameters;
+using KnowledgeBank.Models;
 
 namespace KnowledgeBank.Services.Search;
 
@@ -38,7 +39,8 @@ public class AttachmentChunkSearchIndexService(MeilisearchClient client)
         });
     }
 
-    public async Task<List<string>> SearchAsync(string query, float[] queryEmbedding, Guid attachmentId, int limit = 5) {
+    public async Task<List<MatchedChunk>> SearchAsync(string query, float[] queryEmbedding, Guid attachmentId, int limit = 5) 
+    {
         SearchQuery searchQuery = new()
         {
             Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
@@ -50,10 +52,9 @@ public class AttachmentChunkSearchIndexService(MeilisearchClient client)
 
         var result = (SearchResult<AttachmentChunkDocument>)await client.Index(IndexName).SearchAsync<AttachmentChunkDocument>(query, searchQuery);
 
-        return result.Hits
-                     .OrderByDescending(h => h.RankingScore)
-                     .Select(h => h.ChunkText)
-                     .ToList();
+        return [.. result.Hits
+            .OrderByDescending(h => h.RankingScore)
+            .Select(h => new MatchedChunk(h.ChunkText, h.StartChar, h.EndChar))];
     }
 }
 
@@ -64,6 +65,10 @@ public class AttachmentChunkDocument
     public required string ChatId { get; set; }
     public required int ChunkPart { get; set; }
     public required string ChunkText { get; set; }
+
+    // Where the chunk is in the attachment's stored text. Null for chunks indexed before that text was kept
+    public int? StartChar { get; set; }
+    public int? EndChar { get; set; }
 
     [JsonPropertyName("_vectors")]
     public Dictionary<string, float[]> Vectors { get; set; } = [];

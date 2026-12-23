@@ -40,7 +40,7 @@ public class Chats
     public DateTime? SummarizedThroughCreatedOn { get; set; }
 
     // Navigation property
-    public virtual ICollection<Messages> Messages { get; set; } = new List<Messages>();
+    public virtual ICollection<Message> Messages { get; set; } = new List<Message>();
 }
 
 /// <summary>

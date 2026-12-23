@@ -154,7 +154,7 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction SearchAttachmentContent = new (
         "search_attachment_content",
-        "Search within a specific attached file for relevant sections. The list of files attached to this chat, including their ids, is always provided as a system message. For small files this returns the full content, for large files this returns only the most relevant excerpts, not the full text — you may need multiple targeted queries to build a complete picture. Provide a focused query describing what you're looking for.",
+        "Search within a large file attached to this chat and return its most relevant passages, verbatim, each with its pages or lines and section. The list of attached files, with their ids, is always provided as a system message. Small files are already in the conversation whole and don't need searching. Use read_attachment to read on from a passage or to read the file as a whole.",
         new
         {
             type = "object",
@@ -164,6 +164,24 @@ public static class ChatToolDefinitions
                 query = new { type = "string", description = "What to search for within the file" }
             },
             required = new[] { "attachmentId", "query" },
+            additionalProperties = false
+        }
+    );
+
+    public static readonly MistralFunction ReadAttachment = new(
+        "read_attachment",
+        "Read a file attached to this chat in pieces. Use it for large files, and for files marked as not included in the conversation. Documents with pages (PDFs, slides) are read by pages, e.g. \"12-20\", at most 20 pages per call; others by lines with offset and limit. Each call returns at most ~25k tokens and says where to continue. The first call on a long file without pages or offset starts with an outline of its headings.",
+        new
+        {
+            type = "object",
+            properties = new
+            {
+                attachmentId = new { type = "string", description = "The attachment's ID" },
+                pages = new { type = "string", description = "Page or page range to read, e.g. \"12\" or \"12-20\". Only for documents with pages" },
+                offset = new { type = "integer", description = "Line to start at (1-based). Works for every document" },
+                limit = new { type = "integer", description = "Most lines to read" }
+            },
+            required = new[] { "attachmentId" },
             additionalProperties = false
         }
     );
@@ -207,7 +225,7 @@ public static class ChatToolDefinitions
         }
     );
 
-    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, FindExperts, SearchItemContent, ReadLibraryItem, BrowseLibrary, ListFacets, FindSimilarResources, SearchAttachmentContent];
+    public static readonly MistralFunction[] Library = [Search, GetItemDetails, FindRelatedItems, FindExperts, SearchItemContent, ReadLibraryItem, BrowseLibrary, ListFacets, FindSimilarResources, SearchAttachmentContent, ReadAttachment];
     public static readonly MistralFunction[] ProjectDocuments = [ListProjectDocuments, SearchProjectDocuments, ReadProjectDocument];
     public static readonly MistralFunction[] All = [.. Library, .. ProjectDocuments];
 

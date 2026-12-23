@@ -8,6 +8,7 @@ using KnowledgeBank.Services.Background;
 using Microsoft.AspNetCore.SignalR;
 using System.Text.Json;
 using KnowledgeBank.Models.Chat;
+using System.Globalization;
 
 namespace KnowledgeBank.Services.AI;
 
@@ -22,6 +23,9 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
     private const int MaxHistoryTokens = 80_000;
     private const int MaxSummaryTokens = 2000;
     private const int MessagesKeptUncompacted = 10;
+
+    // How much of the earlier attachments' text goes back into the history, newest first. TODO: calibrate
+    internal const int MaxHistoryAttachmentTokens = 60_000;
 
     // No client can ever join with this id, so SignalR status and reasoning events of an eval turn go nowhere
     private const string EvalConnectionId = "chat-eval";
@@ -63,7 +67,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         - Use find_experts for questions about who to ask, invite or contact on a topic (experts, speakers, podcast guests, panel members, organisations working on it). Explain each suggestion with the reasons it gives, including how recent their work is. Persons listed as only the subject of resources aren't experts by default: check in the text how they appear before suggesting them.
         - Use find_similar_resources to broaden coverage of a subject once you've found one relevant resource — it surfaces content-similar resources a text search might miss, useful both when the user explicitly asks for "more like this" and whenever you want a fuller picture of a topic than search_library alone found. Distinct from find_related_items, which follows explicit tags/authors/organisations rather than content similarity.
         - You can call multiple tools in a single turn when you have several distinct angles to cover — e.g. multiple search_library calls with different queries, or search_item_content on several items at once — instead of spreading them one at a time across turns.
-        - The list of files attached to this chat (if any) is always provided as a separate system message — use search_attachment_content with the attachment's id to look up relevant sections.
+        - Files attached to this chat (if any) are listed in a separate system message. Small ones are in the conversation whole, with the message they came with. For large ones, and older ones marked as not included, use search_attachment_content to find specific sections and read_attachment to read them, like search_item_content and read_library_item for the library. Cite pages from the [p. N] markers.
         - Attachments and {scope} search are complementary, not alternatives — even when an attached file directly and thoroughly answers the question, still call search_library for the same topic, since {scope} may hold separate relevant resources, people, or organisations the attachment doesn't cover.
         {documentTools}
         {projectScope}
@@ -199,7 +203,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         Guid? savedMessageId = await SaveUserMessageAsync(message, chatId, userId);
         if (savedMessageId == null) yield break;
 
-        List<MessageAttachments> attachments = [];
+        List<MessageAttachment> attachments = [];
         if (attachmentIds is { Count: > 0 })
         {
             await chatService.LinkAttachmentsToMessageAsync(Guid.Parse(chatId), savedMessageId.Value, attachmentIds.Select(Guid.Parse).ToList());
@@ -292,7 +296,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         List<object> messages = [new { role = "system", content = BuildSystemPrompt(inProject, toolContext.IncludeLibrary) }];
         MistralFunction[] tools = ChatToolDefinitions.ForScope(inProject);
 
-        List<MessageAttachments> allAttachments = await chatService.GetAttachmentsForChatAsync(Guid.Parse(chatId), activeOnly: true);
+        List<MessageAttachment> allAttachments = await chatService.GetAttachmentsForChatAsync(Guid.Parse(chatId), activeOnly: true);
         if (allAttachments.Count > 0)
             messages.Add(new { role = "system", content = BuildAttachmentsListText(allAttachments) });
 
@@ -422,7 +426,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
     }
 
     private async Task CompactChatAsync(Chats chat) {
-        Messages[] uncompacted = await chatService.GetMessagesForContextAsync(chat.Id, chat.SummarizedThroughCreatedOn);
+        Message[] uncompacted = await chatService.GetMessagesForContextAsync(chat.Id, chat.SummarizedThroughCreatedOn);
         if (uncompacted.Length <= MessagesKeptUncompacted) return;
 
         var toFold = uncompacted.Take(uncompacted.Length - MessagesKeptUncompacted).ToList();
@@ -475,8 +479,9 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
                 catch (Exception ex) { logger.Error(ex, "Compaction failed for chat {ChatId}", chatId); }
             }
 
-            Messages[] recentMessages = await chatService.GetMessagesForContextAsync(chat.Id, chat.SummarizedThroughCreatedOn);
-            return (chat, BuildChatHistory(chat, recentMessages, chatId));
+            Message[] recentMessages = await chatService.GetMessagesForContextAsync(chat.Id, chat.SummarizedThroughCreatedOn);
+            List<MessageAttachment> attachments = await chatService.GetAttachmentsForChatAsync(chat.Id, activeOnly: true);
+            return (chat, BuildChatHistory(chat, recentMessages, attachments, chatId));
         }
         catch (Exception ex)
         {
@@ -485,12 +490,14 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         }
     }
 
-    private List<object> BuildChatHistory(Chats chat, IEnumerable<Messages> recentMessages, string chatId)
+    private List<object> BuildChatHistory(Chats chat, Message[] recentMessages, List<MessageAttachment> attachments, string chatId)
     {
         List<object> chatHistory = [];
 
         if (!string.IsNullOrEmpty(chat.ContextSummary))
             chatHistory.Add(new { role = "assistant", content = $"[Summary of earlier conversation]\n{chat.ContextSummary}" });
+
+        Dictionary<Guid, string> attached = AttachmentsForHistory(recentMessages, attachments, MaxHistoryAttachmentTokens);
 
         foreach (var messageItem in recentMessages)
         {
@@ -501,14 +508,58 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
                 _ => null
             };
 
-            if (role != null)
-                chatHistory.Add(new { role, content = messageItem.Content });
-            else
+            if (role == null)
+            {
                 logger.Warning("Unknown message role {MessageRole} in chat {ChatId}", messageItem.MessageRole, chatId);
+                continue;
+            }
+
+            // Files go back into the message they came with, at the same place every turn, so the prompt cache holds
+            string content = attached.TryGetValue(messageItem.Id, out string? files) ? $"{messageItem.Content}\n\n{files}" : messageItem.Content;
+            chatHistory.Add(new { role, content });
         }
 
         return chatHistory;
     }
+
+    /// <summary>
+    /// What goes with each earlier message for the files attached to it: the whole text of small files, newest first
+    /// while the budget lasts, and a short reference for large files and for small ones past the budget, which the
+    /// model can still read with read_attachment
+    /// </summary>
+    internal static Dictionary<Guid, string> AttachmentsForHistory(Message[] messages, IEnumerable<MessageAttachment> attachments, int budgetTokens)
+    {
+        ILookup<Guid, MessageAttachment> byMessage = attachments.Where(a => a.MessageId != null).ToLookup(a => a.MessageId!.Value);
+        Dictionary<Guid, string> result = [];
+        int left = budgetTokens;
+
+        for (int i = messages.Length - 1; i >= 0; i--)
+        {
+            List<string> parts = [];
+            foreach (MessageAttachment attachment in byMessage[messages[i].Id])
+            {
+                int tokens = (attachment.ExtractedText?.Length ?? 0) / 3;
+                if (!attachment.IsChunked && !string.IsNullOrEmpty(attachment.ExtractedText) && tokens <= left)
+                {
+                    parts.Add(InlineAttachment(attachment));
+                    left -= tokens;
+                }
+                else
+                    parts.Add($"[Attached file: {attachment.FileName} (id: {attachment.Id}), not included here: read it with read_attachment or search it with search_attachment_content]");
+            }
+
+            if (parts.Count > 0)
+                result[messages[i].Id] = string.Join("\n\n", parts);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// An attachment's whole text as it goes into the conversation, with [p. N] markers when it has pages.
+    /// </summary>
+    internal static string InlineAttachment(MessageAttachment attachment)
+        => $"[Attached file: {attachment.FileName} (id: {attachment.Id})]\n{DocumentReader.WithPageMarkers(attachment.ExtractedText ?? "", attachment.PageStarts)}";
 
     private async Task<Guid?> SaveUserMessageAsync(string message, string chatId, string userId)
     {
@@ -531,7 +582,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         }
     }
 
-    internal static (string Content, string? AttachmentNote) BuildMessageWithAttachments(string message, List<MessageAttachments> attachments)
+    internal static (string Content, string? AttachmentNote) BuildMessageWithAttachments(string message, List<MessageAttachment> attachments)
     {
         if (attachments.Count == 0) return (message, null);
 
@@ -544,31 +595,60 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
             {
                 content.AppendLine();
                 content.AppendLine();
-                content.AppendLine($"[Attached file: {attachment.FileName} (id: {attachment.Id})]");
-                content.AppendLine(attachment.ExtractedText);
+                content.AppendLine(InlineAttachment(attachment));
             }
             else
             {
-                note.AppendLine($"The user just attached a large file, \"{attachment.FileName}\" (id: {attachment.Id}). Use search_attachment_content with a relevant query to look up sections before answering.");
+                note.AppendLine($"The user just attached a large file, \"{attachment.FileName}\" (id: {attachment.Id}), too large to include whole. Use search_attachment_content to find the relevant sections, or read_attachment to read it: its first read gives an outline.");
             }
         }
 
         return (content.ToString(), note.Length > 0 ? note.ToString() : null);
     }
 
-    internal static string BuildAttachmentsListText(List<MessageAttachments> attachments)
+    internal static string BuildAttachmentsListText(List<MessageAttachment> attachments)
     {
         StringBuilder sb = new();
-        sb.AppendLine("Files attached to this chat:");
+        sb.AppendLine("Files attached to this chat. Small ones are in the conversation with the message they came with; read or search large ones with read_attachment and search_attachment_content:");
 
         foreach (var attachment in attachments)
         {
-            string sizeLabel = attachment.IsChunked ? " [large document]" : " [small document]";
-            string descriptionLabel = string.IsNullOrEmpty(attachment.Description) ? "" : $" — {attachment.Description}";
-            sb.AppendLine($"- {attachment.FileName} (id: {attachment.Id}){sizeLabel}{descriptionLabel} — Cite as: [ATTACH:{attachment.Id}]");
+            List<string> facts = [attachment.IsChunked ? "large document" : "small document"];
+            if (AttachmentSize(attachment) is string size) facts.Add(size);
+
+            // The document's own title says more than a file name like scan_0012.pdf. Older attachments still have a generated description.
+            string about = AttachmentTitle(attachment) is string title 
+                ? $" - \"{title}\""
+                : string.IsNullOrEmpty(attachment.Description) ? "" : $" - {attachment.Description}";
+
+            sb.AppendLine($"- {attachment.FileName} (id: {attachment.Id}) [{string.Join(", ", facts)}]{about} - Cite as: [ATTACH:{attachment.Id}]");
         }
 
         return sb.ToString();
+    }
+
+    private static string? AttachmentSize(MessageAttachment attachment)
+        => attachment.PageStarts is { Length: > 0 } pages 
+            ? (pages.Length == 1 ? "1 page" : $"{pages.Length} pages")
+            : attachment.ExtractedText is { Length: > 0} text
+                ? $"~{CountWords(text).ToString("N0", CultureInfo.InvariantCulture)} words"
+                : null;
+
+    private static string? AttachmentTitle(MessageAttachment attachment)
+        => attachment.ExtractedText is { Length: > 0} text && IngestionService.FindHeadings(text) is [var first, ..] ? first.Heading : null;
+
+    private static int CountWords(string text)
+    {
+        int words = 0;
+        bool inWord = false;
+
+        foreach (char c in text)
+        {
+            if (char.IsWhiteSpace(c)) inWord = false;
+            else if (!inWord) { inWord = true; words++; }
+        }
+
+        return words;
     }
 
     private async Task<bool> SaveResponseAsync(string response, string chatId, string userId)

@@ -39,7 +39,7 @@ public class ChatOrchestrationHelpersTests
     [Fact]
     public void BuildMessageWithAttachments_SmallFile_IsInlinedIntoMessage()
     {
-        MessageAttachments small = Attachment("notes.txt", isChunked: false, extractedText: "Plan: finish phase 1");
+        MessageAttachment small = Attachment("notes.txt", isChunked: false, extractedText: "Plan: finish phase 1");
 
         var (content, note) = ChatOrchestrationService.BuildMessageWithAttachments("Summarise this", [small]);
 
@@ -52,7 +52,7 @@ public class ChatOrchestrationHelpersTests
     [Fact]
     public void BuildMessageWithAttachments_LargeFile_GoesIntoNoteInsteadOfMessage()
     {
-        MessageAttachments large = Attachment("report.pdf", isChunked: true);
+        MessageAttachment large = Attachment("report.pdf", isChunked: true);
 
         var (content, note) = ChatOrchestrationService.BuildMessageWithAttachments("Summarise this", [large]);
 
@@ -65,8 +65,8 @@ public class ChatOrchestrationHelpersTests
     [Fact]
     public void BuildMessageWithAttachments_Mixed_InlinesSmallAndNotesLarge()
     {
-        MessageAttachments small = Attachment("notes.txt", isChunked: false, extractedText: "inline me");
-        MessageAttachments large = Attachment("report.pdf", isChunked: true);
+        MessageAttachment small = Attachment("notes.txt", isChunked: false, extractedText: "inline me");
+        MessageAttachment large = Attachment("report.pdf", isChunked: true);
 
         var (content, note) = ChatOrchestrationService.BuildMessageWithAttachments("Hi", [small, large]);
 
@@ -79,16 +79,16 @@ public class ChatOrchestrationHelpersTests
     [Fact]
     public void BuildAttachmentsListText_LabelsSizeAndIncludesCiteLine()
     {
-        MessageAttachments small = Attachment("notes.txt", isChunked: false, description: "Meeting notes");
-        MessageAttachments large = Attachment("report.pdf", isChunked: true);
+        MessageAttachment small = Attachment("notes.txt", isChunked: false, description: "Meeting notes");
+        MessageAttachment large = Attachment("report.pdf", isChunked: true);
 
         string text = ChatOrchestrationService.BuildAttachmentsListText([small, large]);
 
-        Assert.Contains($"- notes.txt (id: {small.Id}) [small document] — Meeting notes — Cite as: [ATTACH:{small.Id}]", text);
-        Assert.Contains($"- report.pdf (id: {large.Id}) [large document] — Cite as: [ATTACH:{large.Id}]", text);
+        Assert.Contains($"- notes.txt (id: {small.Id}) [small document] - Meeting notes - Cite as: [ATTACH:{small.Id}]", text);
+        Assert.Contains($"- report.pdf (id: {large.Id}) [large document] - Cite as: [ATTACH:{large.Id}]", text);
     }
 
-    private static MessageAttachments Attachment(string fileName, bool isChunked, string? extractedText = null, string? description = null) => new()
+    private static MessageAttachment Attachment(string fileName, bool isChunked, string? extractedText = null, string? description = null) => new()
     {
         Id = Guid.NewGuid(),
         ChatId = Guid.NewGuid(),

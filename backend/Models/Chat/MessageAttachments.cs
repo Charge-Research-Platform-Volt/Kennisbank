@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace KnowledgeBank.Models;
 
 [Table("message-attachments")]
-public class MessageAttachments
+public class MessageAttachment
 {
     [Column("id")]
     [Key]
@@ -54,7 +54,7 @@ public class MessageAttachments
 
     // Navigation properties
     [JsonIgnore] public virtual Chats Chat { get; set; } = null!;
-    [JsonIgnore] public virtual Messages? Message { get; set; }
+    [JsonIgnore] public virtual Message? Message { get; set; }
 }
 
 public class MessageAttachmentCreateDto

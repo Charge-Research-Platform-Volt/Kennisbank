@@ -15,6 +15,9 @@ public static class SourcePassages
     public const int ContextChars = 1000;
 
     public static List<string> Build(List<MatchedChunk> matches, ResourceText? text, int contextChars = ContextChars)
+        => Build(matches, text?.Text, text?.PageStarts, contextChars);
+
+    public static List<string> Build(List<MatchedChunk> matches, string? text, int[]? pageStarts, int contextChars = ContextChars)
     {
         List<(int Start, int End, int Rank)> slices = [];
         List<(string Passage, int Rank)> passages = [];
@@ -24,17 +27,17 @@ public static class SourcePassages
             MatchedChunk match = matches[rank];
 
             // A position outside the text means the index and the stored text are out of step: show the chunk as it is
-            if (text != null && match.StartChar is int start && match.EndChar is int end && start >= 0 && start < end && end <= text.Text.Length)
-                slices.Add((SnapStart(text.Text, start, contextChars), SnapEnd(text.Text, end, contextChars), rank));
+            if (text != null && match.StartChar is int start && match.EndChar is int end && start >= 0 && start < end && end <= text.Length)
+                slices.Add((SnapStart(text, start, contextChars), SnapEnd(text, end, contextChars), rank));
             else
                 passages.Add((match.Text, rank));
         }
 
         if (slices.Count > 0)
         {
-            List<(int Position, string Heading)> headings = IngestionService.FindHeadings(text!.Text);
-            foreach ((int start, int end, int rank) in Merge(text.Text, slices))
-                passages.Add((Format(text, headings, start, end), rank));
+            List<(int Position, string Heading)> headings = IngestionService.FindHeadings(text!);
+            foreach ((int start, int end, int rank) in Merge(text!, slices))
+                passages.Add((Format(text!, pageStarts, headings, start, end), rank));
         }
 
         return [.. passages.OrderBy(p => p.Rank).Select(p => p.Passage)];
@@ -116,23 +119,23 @@ public static class SourcePassages
     }
 
     /// <summary>The slice with a label line saying where it is: its pages (or lines, when the text has no pages) and the section it opens in</summary>
-    private static string Format(ResourceText text, List<(int Position, string Heading)> headings, int start, int end)
+    private static string Format(string text, int[]? pageStarts, List<(int Position, string Heading)> headings, int start, int end)
     {
-        while (start < end && char.IsWhiteSpace(text.Text[start])) start++;
-        while (end > start && char.IsWhiteSpace(text.Text[end - 1])) end--;
+        while (start < end && char.IsWhiteSpace(text[start])) start++;
+        while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
 
         List<string> location = [];
 
-        if (text.PageAt(start) is int firstPage)
+        if (ResourceText.PageAt(pageStarts, start) is int firstPage)
         {
-            int lastPage = text.PageAt(end - 1) ?? firstPage;
+            int lastPage = ResourceText.PageAt(pageStarts, end - 1) ?? firstPage;
             location.Add(lastPage > firstPage ? $"pp. {firstPage}-{lastPage}" : $"p. {firstPage}");
         }
         else
         {
-            // Without pages, the lines say where read_library_item can read on
-            int firstLine = DocumentReader.LineAt(text.Text, start);
-            int lastLine = DocumentReader.LineAt(text.Text, end - 1);
+            // Without pages, the lines say where a read can go on from
+            int firstLine = DocumentReader.LineAt(text, start);
+            int lastLine = DocumentReader.LineAt(text, end - 1);
             location.Add(lastLine > firstLine ? $"lines {firstLine}-{lastLine}" : $"line {firstLine}");
         }
 
@@ -141,7 +144,7 @@ public static class SourcePassages
         if (section.Heading != null && section.Position < start)
             location.Add($"section \"{section.Heading}\"");
 
-        string passage = text.Text[start..end];
+        string passage = text[start..end];
         return location.Count > 0 ? $"({string.Join(", ", location)})\n{passage}" : passage;
     }
 }

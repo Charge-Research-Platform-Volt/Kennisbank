@@ -48,6 +48,33 @@ public static class DocumentReader
         return error ?? sb.ToString().TrimEnd();
     }
 
+    /// <summary>
+    /// The whole text with a [p. N] marker where each page starts, for a document that goes into the conversation in
+    /// full: the model can then cite pages the same way as from a read. Text without pages comes back unchanged.
+    /// </summary>
+    public static string WithPageMarkers(string text, int[]? pageStarts)
+    {
+        if (pageStarts is not { Length: > 0}) return text;
+
+        StringBuilder sb = new();
+        if (pageStarts[0] > 0) sb.AppendLine(text[..pageStarts[0]].Trim()).AppendLine();
+
+        for (int page = 1; page <= pageStarts.Length; page++)
+        {
+            int start = pageStarts[page - 1];
+            int end = PageEnd(pageStarts, page, text.Length);
+
+            // Pages without text start where the next one does
+            if (end <= start) continue;
+
+            sb.AppendLine($"[p. {page}]");
+            sb.AppendLine(text[start..end].Trim());
+            sb.AppendLine();
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
     private static string? ReadPages(StringBuilder sb, string text, int[] pageStarts, int[] lineStarts, string pages)
     {
         int pageCount = pageStarts.Length;

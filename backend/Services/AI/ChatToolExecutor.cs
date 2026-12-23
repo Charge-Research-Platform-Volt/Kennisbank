@@ -122,6 +122,9 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
                 "search_attachment_content" => await HandleSearchAttachmentContentAsync(
                     scope.ServiceProvider.GetRequiredService<ChatService>(),
                     args, context, cancellationToken),
+                "read_attachment" => await HandleReadAttachmentAsync(
+                    scope.ServiceProvider.GetRequiredService<ChatService>(),
+                    args, context),
                 "list_project_documents" => await HandleListProjectDocumentsAsync(
                     scope.ServiceProvider.GetRequiredService<ProjectDocumentService>(),
                     scope.ServiceProvider.GetRequiredService<ProjectService>(),
@@ -917,28 +920,60 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
     private async Task<string> HandleSearchAttachmentContentAsync(ChatService chatService, JsonDocument args, ChatToolContext context, CancellationToken ct)
     {
-        if (!args.RootElement.TryGetProperty("attachmentId", out var idProp) || !Guid.TryParse(idProp.GetString(), out var attachmentId))
-            return "Error: invalid or missing attachmentId";
-
-        string query = args.RootElement.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
-        if (string.IsNullOrWhiteSpace(query))
+        string query = GetOptionalString(args, "query")?.Trim() ?? "";
+        if (query.Length == 0)
             return "Error: query is required";
 
-        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_attachment_content", $"Searching attached file: {query}");
-
-        MessageAttachments? attachment = await chatService.GetAttachmentByIdAsync(attachmentId);
-        if (attachment == null || attachment.ChatId != context.ChatId)
+        MessageAttachment? attachment = await GetChatAttachmentAsync(chatService, args, context);
+        if (attachment == null)
             return "Error: attachment not found in this chat";
 
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_attachment_content", $"Searching attached file: {query}");
         string citeLine = $"Cite as: [ATTACH:{attachment.Id}]";
 
+        // A small file is in the conversation whole already; this is only reached when the model searches it anyway
         if (!attachment.IsChunked)
-            return string.IsNullOrEmpty(attachment.ExtractedText) ? "No content available." : $"{citeLine}\n\n{attachment.ExtractedText}";
+            return string.IsNullOrEmpty(attachment.ExtractedText) 
+                ? "No content available."
+                : $"{citeLine}\n\n{DocumentReader.WithPageMarkers(attachment.ExtractedText, attachment.PageStarts)}";
 
         float[] queryEmbedding = await embeddingService.GenerateEmbedding(query);
-        List<string> matches = await attachmentChunkSearchIndexService.SearchAsync(query, queryEmbedding, attachmentId);
+        List<MatchedChunk> matches = await attachmentChunkSearchIndexService.SearchAsync(query, queryEmbedding, attachment.Id);
+        if (matches.Count == 0)
+            return "No relevant sections found for that query.";
 
-        return matches.Count == 0 ? "No relevant sections found for that query." : $"{citeLine}\n\n{string.Join("\n---\n", matches)}";
+        // Slices of stored text around each hit, with their pages or lines, like library passages. Files attached
+        // before the text was kept show their chunks as they are
+        List<string> passages = SourcePassages.Build(matches, attachment.ExtractedText, attachment.PageStarts);
+        return $"{citeLine}\n\n{string.Join("\n---\n", passages)}";
+    }
+
+    private async Task<string> HandleReadAttachmentAsync(ChatService chatService, JsonDocument args, ChatToolContext context)
+    {
+        MessageAttachment? attachment = await GetChatAttachmentAsync(chatService, args, context);
+        if (attachment == null)
+            return "Error: attachment not found in this chat";
+        if (string.IsNullOrWhiteSpace(attachment.ExtractedText))
+            return "This file's full text isn't stored (it was attached before that was kept). Use search_attachment_content to look up sections.";
+
+        string? pages = GetOptionalString(args, "pages");
+        int? offset = GetOptionalInt(args, "offset");
+        int? limit = GetOptionalInt(args, "limit");
+        logger.Debug("LLM reading attachment {Name} ({Id}): pages={Pages}, offset={Offset}, limit={Limit}", attachment.FileName, attachment.Id, pages, offset, limit);
+
+        await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("read_attachment", $"Reading {attachment.FileName}");
+
+        return DocumentReader.Read(attachment.FileName, $"Cite as: [ATTACH:{attachment.Id}]", attachment.ExtractedText, attachment.PageStarts, pages, offset, limit);
+    }
+
+    /// <summary>The attachment the arguments name, if it belongs to this chat and the user hasn't removed it from the chat</summary>
+    private static async Task<MessageAttachment?> GetChatAttachmentAsync(ChatService chatService, JsonDocument args, ChatToolContext context)
+    {
+        if (GetOptionalString(args, "attachmentId") is not string value || !Guid.TryParse(value, out Guid id))
+            return null;
+
+        MessageAttachment? attachment = await chatService.GetAttachmentByIdAsync(id);
+        return attachment != null && attachment.ChatId == context.ChatId && !attachment.Detached ? attachment : null;
     }
 
     /// <summary>

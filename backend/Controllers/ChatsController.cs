@@ -97,7 +97,7 @@ public class ChatsController(ChatService chatService, MessageAttachmentService m
         if (!Filetype.SupportedText(extension))
             return Problem($"File type '{extension}' is not supported for chat attachments.", statusCode: 400);
 
-        MessageAttachments attachment = await messageAttachmentService.CreatePendingAttachmentAsync(id, objectId, dto.FileName);
+        MessageAttachment attachment = await messageAttachmentService.CreatePendingAttachmentAsync(id, objectId, dto.FileName);
 
         return Ok(new { attachment.Id, attachment.FileName });
     }
@@ -115,7 +115,7 @@ public class ChatsController(ChatService chatService, MessageAttachmentService m
         if (chat == null) return NotFound();
         if (chat.UserId != userId) return Forbid();
 
-        List<MessageAttachments> attachments = await chatService.GetAttachmentsForChatAsync(id);
+        List<MessageAttachment> attachments = await chatService.GetAttachmentsForChatAsync(id);
         return Ok(attachments.Select(a => new { a.Id, a.FileName, a.Detached }));
     }
 

@@ -26,7 +26,7 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
     {
         string text = "Heat networks in social housing.\n\nThe pilot ran in three cities.";
 
-        MessageAttachments attachment = await AttachAsync("notes.txt", Encoding.UTF8.GetBytes(text));
+        MessageAttachment attachment = await AttachAsync("notes.txt", Encoding.UTF8.GetBytes(text));
 
         Assert.Equal(text, attachment.ExtractedText!.Trim());
         Assert.False(attachment.IsChunked);
@@ -42,7 +42,7 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
         string paragraph = $"This paragraph is about {marker} and district heating in older neighbourhoods. ";
         string text = string.Concat(Enumerable.Repeat(paragraph + "\n\n", MessageAttachmentService.MaxInlineAttachmentTokens * 3 / paragraph.Length + 10));
 
-        MessageAttachments attachment = await AttachAsync("report.txt", Encoding.UTF8.GetBytes(text));
+        MessageAttachment attachment = await AttachAsync("report.txt", Encoding.UTF8.GetBytes(text));
 
         Assert.True(attachment.IsChunked);
         Assert.Equal(text.Trim(), attachment.ExtractedText!.Trim());
@@ -67,7 +67,7 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
             new TestDocuments.Slide(TestDocuments.Shape("title", "Second slide")),
             new TestDocuments.Slide(TestDocuments.Shape("title", "Third slide")));
 
-        MessageAttachments attachment = await AttachAsync("deck.pptx", pptx);
+        MessageAttachment attachment = await AttachAsync("deck.pptx", pptx);
 
         int[] starts = attachment.PageStarts!;
         Assert.Equal(3, starts.Length);
@@ -76,7 +76,102 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
         Assert.Contains("Third slide", attachment.ExtractedText[starts[2]..]);
     }
 
-    private async Task<MessageAttachments> AttachAsync(string fileName, byte[] content)
+    [Fact]
+    public async Task ReadAttachment_ReadsSlidesByPage()
+    {
+        MessageAttachment attachment = await AttachAsync("deck.pptx", ThreeSlides());
+
+        string read = await RunToolAsync(attachment, "read_attachment", new { attachmentId = attachment.Id, pages = "2" });
+
+        Assert.StartsWith($"deck.pptx\nCite as: [ATTACH:{attachment.Id}]\nPage 2 of 3.", read);
+        Assert.Contains("[p. 2]", read);
+        Assert.Contains("Second slide", read);
+        Assert.DoesNotContain("Third slide", read);
+    }
+
+    [Fact]
+    public async Task ReadAttachment_ReadsTextWithoutPagesByLines()
+    {
+        MessageAttachment attachment = await AttachAsync("notes.txt", Encoding.UTF8.GetBytes("Line one\nLine two\nLine three\nLine four"));
+
+        string read = await RunToolAsync(attachment, "read_attachment", new { attachmentId = attachment.Id, offset = 2, limit = 2 });
+
+        Assert.Contains("Lines 2-3 of 4.", read);
+        Assert.Contains("2: Line two\n3: Line three", read);
+        Assert.EndsWith("Continue with offset 4.", read);
+    }
+
+    [Fact]
+    public async Task SearchPassages_OfALargeFile_SayWhereTheyAre()
+    {
+        string marker = "aquifer" + Guid.NewGuid().ToString("N")[..8];
+        string filler = string.Concat(Enumerable.Repeat("Background on district heating in older neighbourhoods.\n\n", MessageAttachmentService.MaxInlineAttachmentTokens * 3 / 55 + 10));
+        string text = $"# Heat report\n\n{filler}## Storage\n\nThe {marker} stores summer heat for winter.\n\n{filler}";
+
+        MessageAttachment attachment = await AttachAsync("heat.txt", Encoding.UTF8.GetBytes(text));
+        Assert.True(attachment.IsChunked);
+
+        string found = "";
+        await Api.WaitUntilAsync(async () =>
+        {
+            found = await RunToolAsync(attachment, "search_attachment_content", new { attachmentId = attachment.Id, query = marker });
+            return found.Contains(marker);
+        }, "the attachment's chunks to become searchable");
+
+        // A slice of the stored text with its lines and section, not the chunk with its "Document:" context line. Which
+        // section depends on whether the top hit is the chunk before or after the heading (they overlap)
+        Assert.Matches(@"\(lines? \d+(-\d+)?, section ""(Heat report|Storage)""\)", found);
+        Assert.DoesNotContain("Document: heat.txt", found);
+    }
+
+    [Fact]
+    public async Task AnAttachmentFromAnotherChat_OrRemovedFromThisOne_IsNotReachable()
+    {
+        MessageAttachment attachment = await AttachAsync("notes.txt", Encoding.UTF8.GetBytes("Private notes"));
+
+        Assert.StartsWith("Error: attachment not found in this chat", await RunToolAsync(attachment, "read_attachment", new { attachmentId = attachment.Id }, chatId: Guid.NewGuid()));
+        Assert.StartsWith("Error: attachment not found in this chat", await RunToolAsync(attachment, "search_attachment_content", new { attachmentId = attachment.Id, query = "notes" }, chatId: Guid.NewGuid()));
+
+        using (IServiceScope scope = fixture.Services.CreateScope())
+            Assert.True(await scope.ServiceProvider.GetRequiredService<MessageAttachmentService>().DetachAttachmentAsync(attachment.ChatId, attachment.Id));
+
+        Assert.StartsWith("Error: attachment not found in this chat", await RunToolAsync(attachment, "read_attachment", new { attachmentId = attachment.Id }));
+        Assert.StartsWith("Error: attachment not found in this chat", await RunToolAsync(attachment, "search_attachment_content", new { attachmentId = attachment.Id, query = "notes" }));
+    }
+
+    [Fact]
+    public async Task AnAttachmentFromBeforeTextsWereKept_PointsToSearch()
+    {
+        var (_, userId) = await fixture.LoginAsNewUserAsync();
+        MessageAttachment old = new()
+        {
+            Id = Guid.NewGuid(),
+            ChatId = await CreateChatAsync(userId),
+            FileName = "old.pdf",
+            Extension = ".pdf",
+            ExtractedText = null,
+            IsChunked = true,
+            CreatedOn = DateTime.UtcNow
+        };
+        using (IServiceScope scope = fixture.Services.CreateScope())
+        {
+            DatabaseContext db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            db.MessageAttachments.Add(old);
+            await db.SaveChangesAsync();
+        }
+
+        string read = await RunToolAsync(old, "read_attachment", new { attachmentId = old.Id });
+
+        Assert.Contains("isn't stored", read);
+        Assert.Contains("search_attachment_content", read);
+    }
+
+    private static byte[] ThreeSlides() => TestDocuments.Pptx(
+        new TestDocuments.Slide(TestDocuments.Shape("title", "First slide")),
+        new TestDocuments.Slide(TestDocuments.Shape("title", "Second slide")),
+        new TestDocuments.Slide(TestDocuments.Shape("title", "Third slide")));
+
+    private async Task<MessageAttachment> AttachAsync(string fileName, byte[] content)
     {
         var (client, userId) = await fixture.LoginAsNewUserAsync();
         Guid chatId = await CreateChatAsync(userId);
@@ -90,13 +185,14 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
         return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().MessageAttachments.AsNoTracking().SingleAsync(a => a.Id == id);
     }
 
-    private async Task<string> RunToolAsync(MessageAttachments attachment, string tool, object args)
+    /// <summary>Runs a tool in the attachment's own chat, or in <paramref name="chatId"/> when given</summary>
+    private async Task<string> RunToolAsync(MessageAttachment attachment, string tool, object args, Guid? chatId = null)
     {
         using IServiceScope scope = fixture.Services.CreateScope();
         return await scope.ServiceProvider.GetRequiredService<ChatToolExecutor>().ExecuteAsync(
             new MistralToolCall("call-1", tool, JsonSerializer.Serialize(args)),
             "Test question",
-            new ChatToolContext(attachment.ChatId, Guid.NewGuid().ToString(), IsOwner: false, null, "test-connection"),
+            new ChatToolContext(chatId ?? attachment.ChatId, Guid.NewGuid().ToString(), IsOwner: false, null, "test-connection"),
             CancellationToken.None);
     }
 
