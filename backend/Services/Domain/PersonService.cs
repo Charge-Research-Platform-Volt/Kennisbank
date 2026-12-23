@@ -436,7 +436,7 @@ public class PersonService(DatabaseContext db, LibrarySearchIndexService library
             JOIN entities ea ON a.id = ea.id
             JOIN persons b ON a.id < b.id
             JOIN entities eb ON b.id = eb.id
-            WHERE similarity(ea.name, eb.name) > {threshold} (
+            WHERE (similarity(ea.name, eb.name) > {threshold}
                OR ea.name ILIKE ANY(eb.aliases)
                OR eb.name ILIKE ANY(ea.aliases)
             ) AND NOT EXISTS (

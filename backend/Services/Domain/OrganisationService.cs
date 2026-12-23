@@ -423,7 +423,7 @@ public class OrganisationService(DatabaseContext db, LibrarySearchIndexService l
             JOIN entities ea ON a.id = ea.id
             JOIN organisations b ON a.id < b.id
             JOIN entities eb ON b.id = eb.id
-            WHERE similarity(ea.name, eb.name) > {threshold} (
+            WHERE (similarity(ea.name, eb.name) > {threshold}
                OR ea.name ILIKE ANY(eb.aliases)
                OR eb.name ILIKE ANY(ea.aliases)
             ) AND NOT EXISTS (
