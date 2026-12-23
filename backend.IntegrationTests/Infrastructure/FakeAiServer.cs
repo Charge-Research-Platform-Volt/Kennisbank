@@ -29,6 +29,13 @@ public sealed class FakeAiServer : IDisposable
     /// </summary>
     public volatile bool FailConversions;
 
+    /// <summary>
+    /// The pages fake Mistral OCR returns for any document while set; null leaves OCR unanswered (404), as tests not
+    /// about OCR expect. Global like <see cref="FailConversions"/>, because the OCR request only carries a file URL, so
+    /// set it in a try/finally.
+    /// </summary>
+    public volatile string[]? OcrPages;
+
     private readonly WireMockServer server = WireMockServer.Start();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> failMarkers = new();
 
@@ -79,6 +86,24 @@ public sealed class FakeAiServer : IDisposable
                     BodyData = Body(json)
                 };
             }));
+
+        // Mistral OCR: upload the file, get a signed URL for it, run OCR on that URL, delete the file
+        server
+            .Given(Request.Create().WithPath("/mistral/files").UsingPost())
+            .RespondWith(Response.Create().WithCallback(_ => OcrPages == null
+                ? new WireMock.ResponseMessage { StatusCode = 404, BodyData = Body("No matching mapping found") }
+                : JsonResponse("""{"id":"fake-ocr-file"}""")));
+        server
+            .Given(Request.Create().WithPath("/mistral/files/fake-ocr-file/url").UsingGet())
+            .RespondWith(Response.Create().WithCallback(_ => JsonResponse("""{"url":"https://files.invalid/fake-ocr-file"}""")));
+        server
+            .Given(Request.Create().WithPath("/mistral/ocr").UsingPost())
+            .RespondWith(Response.Create().WithCallback(_ => OcrPages is string[] pages
+                ? JsonResponse(JsonSerializer.Serialize(new { model = "fake-ocr", pages = pages.Select((markdown, index) => new { index, markdown }) }))
+                : new WireMock.ResponseMessage { StatusCode = 404, BodyData = Body("No matching mapping found") }));
+        server
+            .Given(Request.Create().WithPath("/mistral/files/fake-ocr-file").UsingDelete())
+            .RespondWith(Response.Create().WithStatusCode(200));
 
         // Headscale: test users never have a VPN account, so deleting a user finds nothing to remove
         server
@@ -183,6 +208,13 @@ public sealed class FakeAiServer : IDisposable
         Buffer.BlockCopy(vector, 0, bytes, 0, bytes.Length);
         return bytes;
     }
+    private static WireMock.ResponseMessage JsonResponse(string json) => new()
+    {
+        StatusCode = 200,
+        Headers = new Dictionary<string, WireMock.Types.WireMockList<string>> { ["Content-Type"] = new("application/json") },
+        BodyData = Body(json)
+    };
+
 
     private static WireMock.Util.BodyData Body(string json) => new()
     {

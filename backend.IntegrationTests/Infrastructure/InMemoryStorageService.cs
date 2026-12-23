@@ -39,7 +39,8 @@ public sealed class InMemoryStorageService : IStorageService
         if (!objects.TryGetValue(Key(bucketName, objectName), out byte[]? data))
             throw new FileNotFoundException($"Object {objectName} not found");
 
-        return Task.FromResult(new ObjectDownloadResponse(new MemoryStream(data), new Dictionary<string, string>(), data.Length, "application/octet-stream"));
+        // Like S3, whose download is a network stream: readable once, front to back, without seeking
+        return Task.FromResult(new ObjectDownloadResponse(new ForwardOnlyStream(data), new Dictionary<string, string>(), data.Length, "application/octet-stream"));
     }
 
     public Task DeleteObjectAsync(string bucketName, string objectName)
@@ -84,5 +85,30 @@ public sealed class InMemoryStorageService : IStorageService
     {
         uploads.TryRemove(uploadId, out _);
         return Task.CompletedTask;
+    }
+}
+
+/// <summary>A read-only stream that can't seek, like the network stream a real storage download returns</summary>
+internal sealed class ForwardOnlyStream(byte[] data) : Stream
+{
+    private readonly MemoryStream inner = new(data, writable: false);
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) inner.Dispose();
+        base.Dispose(disposing);
     }
 }

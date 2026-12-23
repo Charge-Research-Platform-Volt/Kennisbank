@@ -77,6 +77,29 @@ public class ChatAttachmentTests(KennisbankFixture fixture)
     }
 
     [Fact]
+    public async Task APdf_GoesThroughOcr_FromAStreamThatCantSeek_AndKeepsItsPages()
+    {
+        // Storage downloads can't seek (S3, and the test storage like it); OCR must cope with that
+        fixture.Ai.OcrPages = ["# Heat networks\n\nThe first page.", "The second page.", "The third page."];
+        try
+        {
+            MessageAttachment attachment = await AttachAsync("scan_0012.pdf", "%PDF-1.4 fake"u8.ToArray());
+
+            int[] starts = attachment.PageStarts!;
+            Assert.Equal(3, starts.Length);
+            Assert.Contains("The second page.", attachment.ExtractedText![starts[1]..starts[2]]);
+            Assert.False(attachment.IsChunked);
+
+            string read = await RunToolAsync(attachment, "read_attachment", new { attachmentId = attachment.Id, pages = "3" });
+            Assert.Contains("[p. 3]\nThe third page.", read);
+        }
+        finally
+        {
+            fixture.Ai.OcrPages = null;
+        }
+    }
+
+    [Fact]
     public async Task ReadAttachment_ReadsSlidesByPage()
     {
         MessageAttachment attachment = await AttachAsync("deck.pptx", ThreeSlides());

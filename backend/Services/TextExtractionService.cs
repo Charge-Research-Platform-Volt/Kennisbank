@@ -127,7 +127,8 @@ public class TextExtractionService(ILogger<TextExtractionService> logger, Enviro
         logger.LogInformation("Using Mistral OCR for {FileType}", fileExtension);
         string resolvedModel = model ?? await ResolveOcrModelIdAsync();
 
-        stream.Position = 0;
+        // A stream straight from storage can't seek; it's still at the start, and is copied into memory right below
+        if (stream.CanSeek) stream.Position = 0;
         using MemoryStream ms = new();
         await stream.CopyToAsync(ms);
 
