@@ -135,14 +135,40 @@ public class DocumentReaderTests
     }
 
     [Fact]
-    public void TheOutline_ListsAtMost80Headings()
+    public void TheOutline_ListsEveryHeadingThatFits_SoLaterChaptersArentCutOff()
     {
-        string read = Read(WithHeadings(100, 10));
+        // Like a regulation with 13 chapters and two headings per article: hundreds of short headings
+        string read = Read(WithHeadings(300, 3));
 
-        Assert.Contains("Outline (100 headings):", read);
-        Assert.Contains("Chapter 79 (", read);
-        Assert.DoesNotContain("Chapter 81 (", read);
-        Assert.Contains("... and 20 more headings", read);
+        Assert.Contains("Outline (300 headings):", read);
+        Assert.Contains("- Chapter 299 (", read);
+        Assert.Contains("  - Section 300 (", read);
+        Assert.DoesNotContain("more headings", read);
+    }
+
+    [Fact]
+    public void TheOutline_StopsAtItsShareOfTheRead_AndSaysHowManyAreLeft()
+    {
+        string read = Read(WithHeadings(3000, 2));
+
+        int start = read.IndexOf("Outline (3000 headings):", StringComparison.Ordinal);
+        int end = read.IndexOf("\nLines 1-", StringComparison.Ordinal);
+        string outline = read[start..end];
+        int shown = outline.Split('\n').Count(l => l.TrimStart().StartsWith("- "));
+
+        Assert.InRange(outline.Length, 15_000, 21_000);
+        Assert.Contains($"... and {3000 - shown} more headings", outline);
+    }
+
+    [Fact]
+    public void TheOutline_CountsTowardTheCap_SoAFirstReadIsNoLargerThanAnyOther()
+    {
+        string withOutline = Read(WithHeadings(3000, 2));
+        string withoutOutline = Read(WithHeadings(3000, 2), offset: 1);
+
+        // The same text, read from its first line: the outline takes the place of part of the content
+        Assert.Contains("Outline", withOutline);
+        Assert.InRange(withOutline.Length, withoutOutline.Length - 2_000, withoutOutline.Length + 2_000);
     }
 
     [Fact]

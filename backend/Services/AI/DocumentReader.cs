@@ -12,10 +12,13 @@ namespace KnowledgeBank.Services.AI;
 /// </summary>
 public static class DocumentReader
 {
-    // ~25k tokens at the chat's estimate of 3 characters per token. Placeholders until calibration
+    // ~25k tokens at the chat's estimate of 3 characters per token, outline included. Placeholders until calibration
     public const int MaxChars = 75_000;
     public const int MaxPages = 20;
-    private const int MaxOutlineHeadings = 80;
+
+    // The most of a read the outline may take: room for ~300 short headings, so a long document's later chapters
+    // aren't cut off after its first few dozen headings
+    private const int MaxOutlineChars = 20_000;
 
     private static readonly Regex PageRange = new(@"^\s*(\d+)\s*(?:[-–]\s*(\d+))?\s*$", RegexOptions.Compiled);
 
@@ -38,12 +41,18 @@ public static class DocumentReader
         sb.AppendLine(title);
         sb.AppendLine(citeLine);
 
+        // The outline counts toward the cap, so a first read with one is no larger than any other
+        int budget = MaxChars;
         if (pages == null && offset == null && text.Length > MaxChars)
+        {
+            int before = sb.Length;
             AppendOutline(sb, text, pageStarts, lineStarts);
+            budget -= sb.Length - before;
+        }
 
         string? error = offset != null || !paged
-            ? ReadLines(sb, text, pageStarts, lineStarts, offset ?? 1, limit)
-            : ReadPages(sb, text, pageStarts!, lineStarts, pages ?? $"1-{pageStarts!.Length}");
+            ? ReadLines(sb, text, pageStarts, lineStarts, offset ?? 1, limit, budget)
+            : ReadPages(sb, text, pageStarts!, lineStarts, pages ?? $"1-{pageStarts!.Length}", budget);
 
         return error ?? sb.ToString().TrimEnd();
     }
@@ -75,7 +84,7 @@ public static class DocumentReader
         return sb.ToString().TrimEnd();
     }
 
-    private static string? ReadPages(StringBuilder sb, string text, int[] pageStarts, int[] lineStarts, string pages)
+    private static string? ReadPages(StringBuilder sb, string text, int[] pageStarts, int[] lineStarts, string pages, int maxChars)
     {
         int pageCount = pageStarts.Length;
         Match range = PageRange.Match(pages);
@@ -91,13 +100,13 @@ public static class DocumentReader
         // Whole pages, as many as fit both caps
         int start = pageStarts[from - 1];
         int last = from;
-        while (last < to && last + 1 - from < MaxPages && PageEnd(pageStarts, last + 1, text.Length) - start <= MaxChars)
+        while (last < to && last + 1 - from < MaxPages && PageEnd(pageStarts, last + 1, text.Length) - start <= maxChars)
             last++;
 
         // A single page longer than one read is cut off; its lines can be read on from there
         int end = PageEnd(pageStarts, last, text.Length);
-        bool cut = end - start > MaxChars;
-        if (cut) end = SnapBack(text, start + MaxChars, start);
+        bool cut = end - start > maxChars;
+        if (cut) end = SnapBack(text, start + maxChars, start);
 
         sb.AppendLine(last > from ? $"Pages {from}-{last} of {pageCount}." : $"Page {from} of {pageCount}.");
         sb.AppendLine();
@@ -123,7 +132,7 @@ public static class DocumentReader
         return null;
     }
 
-    private static string? ReadLines(StringBuilder sb, string text, int[]? pageStarts, int[] lineStarts, int first, int? limit)
+    private static string? ReadLines(StringBuilder sb, string text, int[]? pageStarts, int[] lineStarts, int first, int? limit, int maxChars)
     {
         int lineCount = lineStarts.Length;
         if (first < 1 || first > lineCount)
@@ -132,13 +141,13 @@ public static class DocumentReader
         int maxLast = limit is int l && l > 0 ? Math.Min(lineCount, first + l - 1) : lineCount;
         int start = lineStarts[first - 1];
         int last = first;
-        while (last < maxLast && LineEnd(lineStarts, last + 1, text.Length) - start <= MaxChars)
+        while (last < maxLast && LineEnd(lineStarts, last + 1, text.Length) - start <= maxChars)
             last++;
 
         // Only the first line can be longer than one read: it's cut off
         int end = LineEnd(lineStarts, last, text.Length);
-        bool cut = end - start > MaxChars;
-        if (cut) end = SnapBack(text, start + MaxChars, start);
+        bool cut = end - start > maxChars;
+        if (cut) end = SnapBack(text, start + maxChars, start);
 
         string pageNote = "";
         if (ResourceText.PageAt(pageStarts, start) is int firstPage)
@@ -181,17 +190,26 @@ public static class DocumentReader
         if (headings.Count == 0) return;
 
         sb.AppendLine($"Too long for one read. Outline ({headings.Count} headings):");
-        foreach ((int position, string heading) in headings.Take(MaxOutlineHeadings))
+        
+        int start = sb.Length;
+        int shown = 0;
+        foreach ((int position, string heading) in headings)
         {
             int level = 0;
             while (position + level < text.Length && text[position + level] == '#') level++;
 
-            string where = ResourceText.PageAt(pageStarts, position) is int page ? $"p. {page}": $"line {LineAt(lineStarts, position)}";
-            sb.AppendLine($"{new string(' ', 2 * Math.Max(0, level - 1))}- {heading} ({where})");
+            string where = ResourceText.PageAt(pageStarts, position) is int page
+                ? $"p. {page}"
+                : $"line {LineAt(lineStarts, position)}";
+            string line = $"{new string(' ', 2 * Math.Max(0, level - 1))}- {heading} ({where})";
+            if (sb.Length - start + line.Length > MaxOutlineChars) break;
+
+            sb.AppendLine(line);
+            shown++;
         }
 
-        if (headings.Count > MaxOutlineHeadings)
-            sb.AppendLine($"... and {headings.Count - MaxOutlineHeadings} more headings");
+        if (shown < headings.Count)
+            sb.AppendLine($"... and {headings.Count - shown} more headings");
 
         sb.AppendLine();
     }
