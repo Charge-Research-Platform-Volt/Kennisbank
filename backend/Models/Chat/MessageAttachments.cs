@@ -23,9 +23,23 @@ public class MessageAttachments
     [Column("extension")]
     public required string Extension { get; set; }
 
+    /// <summary>
+    /// The file's full text. Kept for every attachment after the update. Attachments chunked before
+    /// that only have their search chunks, so theirs is null
+    /// </summary>
     [Column("extracted-text")]
     public string? ExtractedText { get; set; }
 
+    /// <summary>
+    /// Where each page starts in ExtractedText: page n starts at PageStarts[n - 1].
+    /// Null when the file has no pages (docx, plain text) or was attached before pages were kept
+    /// </summary>
+    [Column("page-starts")]
+    public int[]? PageStarts { get; set; }
+
+    /// <summary>
+    /// Too large to include whole: searched and read in pieces instead
+    /// </summary>
     [Column("is-chunked")]
     public required bool IsChunked { get; set; }
 
