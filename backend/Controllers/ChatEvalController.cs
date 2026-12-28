@@ -17,6 +17,7 @@ public class ChatEvalController(
     IBackgroundTaskQueue taskQueue,
     EnvironmentConfig environmentConfig,
     ChatEvalService chatEvalService,
+    EmbeddingService embeddingService,
     ChatEvalRunState runState,
     DatabaseContext database) : AppControllerBase
 {
@@ -85,6 +86,22 @@ public class ChatEvalController(
             .FirstOrDefaultAsync();
 
         return Ok(latest == null ? [] : ChatEvalService.ParseCases(latest));
+    }
+
+    [HttpPost("embeddings")]
+    [SwaggerOperation(Summary = "Embed search queries, to test search settings directly against Meilisearch")]
+    [SwaggerResponse(200, "A JSON file with each query and its embedding")]
+    [SwaggerResponse(400, "No queries, or an empty one")]
+    public async Task<IActionResult> Embeddings([FromBody] string[] queries)
+    {
+        if (queries.Length is 0 or > 500 || queries.Any(string.IsNullOrWhiteSpace))
+            return Problem("Give 1 to 500 queries, none of them empty.", statusCode: StatusCodes.Status400BadRequest);
+
+        float[][] embeddings = await embeddingService.GenerateEmbeddings(queries);
+        var result = queries.Select((query, i) => new { query, embedding = embeddings[i] });
+
+        // As a file: hundreds of embeddings are too much for Swagger to display
+        return File(JsonSerializer.SerializeToUtf8Bytes(result), "application/octet-stream", "query-embeddings.json");
     }
 
     [HttpPost("cancel")]
