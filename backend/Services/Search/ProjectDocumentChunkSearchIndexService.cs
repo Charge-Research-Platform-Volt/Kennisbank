@@ -57,7 +57,7 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client)
 
         var result = (SearchResult<ProjectDocumentChunkDocument>)await client.Index(IndexName).SearchAsync<ProjectDocumentChunkDocument>(query, searchQuery);
 
-        return [.. result.Hits.OrderByDescending(h => h.RankingScore)];
+        return [.. result.Hits];
     }
 
     public async Task DeleteByProjectIdAsync(Guid projectId)

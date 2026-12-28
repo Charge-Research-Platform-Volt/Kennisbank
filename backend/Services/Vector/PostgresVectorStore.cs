@@ -88,7 +88,6 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
         float[][] embeddings = await aiClientProvider.GenerateEmbeddings(chunks.Select(c => c.Text).ToList());
 
         await using var database = await dbFactory.CreateDbContextAsync();
-        List<ChunkSearchDocument> searchDocs = [];
         float[]? metadataEmbedding = null;
 
         for (int i = 0; i < chunks.Count; i++)
@@ -108,16 +107,6 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
             };
 
             database.EntityChunks.Add(entityChunk);
-            searchDocs.Add(new ChunkSearchDocument
-            {
-                Id = entityChunk.Id.ToString(),
-                ParentId = entityId.ToString(),
-                ParentType = entityType,
-                ChunkType = chunk.Type.ToString(),
-                ChunkPart = chunk.Part,
-                ChunkText = chunk.Text,
-                Vectors = new() { ["default"] = embeddingArray }
-            });
 
             if (chunk.Type == ChunkType.MetaData)
                 metadataEmbedding = embeddingArray;
@@ -130,11 +119,7 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
             await transaction.CommitAsync();
         }
 
-        // Store chunk embeddings in Meilisearch
-        await chunkSearchIndexService.DeleteByParentIdAsync(entityId);
-        await chunkSearchIndexService.IndexChunksAsync(searchDocs);
-
-        // Store metadata embedding
+        // Meilisearch searches persons and organisations by their fields and this embedding, not by these chunks
         if (metadataEmbedding != null)
             await librarySearchIndexService.UpdateEntityVectorAsync(entityId, metadataEmbedding);
     }
@@ -161,7 +146,6 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
             .Where(c => c.EntityId == entityId)
             .ExecuteDeleteAsync();
 
-        await chunkSearchIndexService.DeleteByParentIdAsync(entityId);
         return deleted > 0;
     }
 

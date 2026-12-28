@@ -5,9 +5,15 @@ using KnowledgeBank.Models;
 
 namespace KnowledgeBank.Services.Search;
 
-public class ChunkSearchIndexService(MeilisearchClient client)
+public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchClient federatedSearchClient)
 {
     private const string IndexName = "chunks";
+
+    private const int CropLength = 30;
+    private const string HighlightPreTag = "\u0001";
+    private const string HighlightPostTag = "\u0002";
+    private static readonly string[] CropFields = ["chunkText", "description"];
+    private static readonly string[] HighlightFields = ["chunkText", "description", "occupation", "aliases"];
 
     public async Task EnsureIndexConfiguredAsync()
     {
@@ -39,7 +45,7 @@ public class ChunkSearchIndexService(MeilisearchClient client)
         });
     }
 
-    public async Task<int> DeleteOrphanedAsync(HashSet<Guid> validResourceIds, HashSet<Guid> validEntityIds)
+    public async Task<int> DeleteOrphanedAsync(HashSet<Guid> validResourceIds)
     {
         List<ChunkParentRef> all = [];
         int offset = 0;
@@ -51,7 +57,7 @@ public class ChunkSearchIndexService(MeilisearchClient client)
             {
                 Limit = pageSize,
                 Offset = offset,
-                Fields = ["id", "parentId", "parentType"]
+                Fields = ["id", "parentId"]
             });
 
             List<ChunkParentRef> results = page.Results.ToList();
@@ -62,7 +68,7 @@ public class ChunkSearchIndexService(MeilisearchClient client)
         }
 
         List<string> orphanIds = all
-            .Where(d => !(d.ParentType == "resource" ? validResourceIds.Contains(Guid.Parse(d.ParentId)) : validEntityIds.Contains(Guid.Parse(d.ParentId))))
+            .Where(d => !validResourceIds.Contains(Guid.Parse(d.ParentId)))
             .Select(d => d.Id)
             .ToList();
 
@@ -112,78 +118,100 @@ public class ChunkSearchIndexService(MeilisearchClient client)
             .ToList();
     }
 
-    public async Task<List<ChunkSearchResult>> SearchAsync(string query, float[] queryEmbedding, int limit, Guid[]? parentIdFilter = null, string? typeFilter = null, Guid[]? excludeParentIds = null, int chunksPerParent = 3, bool crop = true)
+    /// <summary>
+    /// Searches the whole library: passages by keyword and by meaning, and persons and organisations by keyword. By
+    /// meaning, any name looks a bit like any question, so they only take part in that when the type filter asks for them
+    /// </summary>
+    public async Task<List<ChunkSearchResult>> SearchAsync(string query, float[] queryEmbedding, int limit, Guid[]? onlyIds = null, string? typeFilter = null, Guid[]? excludeIds = null, int chunksPerParent = 3, bool crop = true)
+    {
+        double[] vector = Array.ConvertAll(queryEmbedding, v => (double)v);
+        double semanticRatio = SearchTuning.GetSemanticRatio(query);
+        string? type = typeFilter is "resource" or "person" or "organisation" ? typeFilter : null;
+
+        List<FederatedQuery> queries = [];
+
+        if (type is null or "resource")
+        {
+            string? filter = BuildFilter("parentId", onlyIds, excludeIds, "parentType = \"resource\"");
+            queries.Add(BuildPart(IndexName, query, filter, 1 - semanticRatio, null, crop));
+            // A reference list is about everything it lists, so it only counts when its words match
+            queries.Add(BuildPart(IndexName, query, $"{filter} AND isReference = false", semanticRatio, vector, crop));
+        }
+
+        if (type != "resource")
+        {
+            string? filter = BuildFilter("id", onlyIds, excludeIds, type == null ? null : $"type = \"{type}\"");
+            queries.Add(BuildPart(LibrarySearchIndexService.EntitiesIndex, query, filter, 1 - semanticRatio, null, crop));
+            if (type != null) queries.Add(BuildPart(LibrarySearchIndexService.EntitiesIndex, query, filter, semanticRatio, vector, crop));
+        }
+
+        // Each resource once, with its best passage. Persons and organisations have no parentId and are all kept
+        FederatedSearchResult<ContentHit> found = await federatedSearchClient.SearchAsync<ContentHit>(queries, 0, limit, distinct: "parentId");
+        Dictionary<string, List<ContentHit>> passages = await FindPassagesAsync(query, vector, semanticRatio, found.Hits, chunksPerParent, crop);
+
+        return [.. found.Hits.Select(h => new ChunkSearchResult
+        {
+            ParentId = Guid.Parse(h.ParentId ?? h.Id),
+            MatchedChunks = h.ParentId == null
+                ? h.GetProfile(crop) is { Length: > 0 } profile ? [new MatchedChunk(profile)] : []
+                : [.. passages.GetValueOrDefault(h. ParentId, []).Prepend(h).DistinctBy(c => c.Id).Take(chunksPerParent).Select(c => new MatchedChunk(c.GetText(crop), c.StartChar, c.EndChar))],
+            Score = (float)(h.RankingScore ?? 0)
+        })];
+    }
+
+    /// <summary>
+    /// The best passages of each found resource. One search per resource, sent together: in one shared search, a resource
+    /// with many good passages would leave no room for the others
+    /// </summary>
+    private async Task<Dictionary<string, List<ContentHit>>> FindPassagesAsync(string query, double[] vector, double semanticRatio, List<ContentHit> found, int chunksPerParent, bool crop)
+    {
+        string[] resourceIds = [.. found.Where(h => h.ParentId != null).Select(h => h.ParentId!)];
+        if (resourceIds.Length == 0 || chunksPerParent == 1) return [];
+
+        List<List<ContentHit>> results = await federatedSearchClient.SearchEachAsync<ContentHit>(resourceIds.Select(id => new SearchQuery
+        {
+            IndexUid = IndexName,
+            Q = query,
+            Filter = $"parentId = \"{id}\" AND isReference = false",
+            Vector = vector,
+            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = semanticRatio },
+            AttributesToCrop = crop ? CropFields : null,
+            CropLength = crop ? CropLength : null,
+            AttributesToHighlight = crop ? HighlightFields : null,
+            HighlightPreTag = crop ? HighlightPreTag : null,
+            HighlightPostTag = crop ? HighlightPostTag : null,
+            Limit = chunksPerParent
+        }));
+
+        return resourceIds.Zip(results).ToDictionary(x => x.First, x => x.Second);
+    }
+
+    private static FederatedQuery BuildPart(string index, string query, string? filter, double weight, double[]? vector, bool crop)
+        => new()
+        {
+            IndexUid = index,
+            Q = query,
+            Filter = filter,
+            Vector = vector,
+            Hybrid = vector == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = 1 },
+            FederationOptions = new FederationWeight(weight),
+            // Cropped, highlighted snippets are for the search page. The chat needs the whole passage
+            AttributesToCrop = crop ? CropFields : null,
+            CropLength = crop ? CropLength : null,
+            AttributesToHighlight = crop ? HighlightFields : null,
+            HighlightPreTag = crop ? HighlightPreTag : null,
+            HighlightPostTag = crop ? HighlightPostTag : null
+        };
+
+    private static string? BuildFilter(string idField, Guid[]? onlyIds, Guid[]? excludeIds, string? typeClause)
     {
         List<string> clauses = [];
 
-        if (parentIdFilter?.Length > 0)
-            clauses.Add($"parentId IN [{string.Join(", ", parentIdFilter.Select(id => $"\"{id}\""))}]");
+        if (typeClause != null) clauses.Add(typeClause);
+        if (onlyIds?.Length > 0) clauses.Add(LibrarySearchIndexService.BuildInClause(idField, [.. onlyIds.Select(id => id.ToString())]));
+        if (excludeIds?.Length > 0) clauses.Add($"NOT ({LibrarySearchIndexService.BuildInClause(idField, [.. excludeIds.Select(id => id.ToString())])})");
 
-        if (!string.IsNullOrEmpty(typeFilter))
-            clauses.Add($"parentType = \"{typeFilter}\"");
-
-        if (excludeParentIds?.Length > 0)
-            clauses.Add($"NOT (parentId IN [{string.Join(", ", excludeParentIds.Select(id => $"\"{id}\""))}])");
-
-        string? filter = clauses.Count > 0 ? string.Join(" AND ", clauses) : null;
-        double semanticRatio = SearchTuning.GetSemanticRatio(query);
-
-        var rankQuery = new SearchQuery
-        {
-            Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
-            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = semanticRatio },
-            Filter = filter,
-            Distinct = "parentId",
-            ShowRankingScore = true,
-            Limit = limit
-        };
-
-        var rankResult = (SearchResult<ChunkSearchDocument>)await client.Index(IndexName).SearchAsync<ChunkSearchDocument>(query, rankQuery);
-        var rankedParents = rankResult.Hits
-            .Select(h => (h.ParentId, h.ParentType, Score: h.RankingScore ?? 0))
-            .ToList();
-
-        if (rankedParents.Count == 0) return [];
-
-        string parentsClause = $"parentId IN [{string.Join(", ", rankedParents.Select(p => $"\"{p.ParentId}\""))}]";
-
-        var snippetQuery = new SearchQuery
-        {
-            Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
-            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = semanticRatio },
-            Filter = parentsClause,
-            ShowRankingScore = true,
-            Limit = rankedParents.Count * chunksPerParent
-        };
-
-        // Cropped, highlighed snippets are for library search UI. The chat needs the whole chunk
-        if (crop)
-        {
-            snippetQuery.AttributesToCrop = ["chunkText"];
-            snippetQuery.CropLength = 30;
-            snippetQuery.AttributesToHighlight = ["chunkText"];
-            snippetQuery.HighlightPreTag = "\u0001";
-            snippetQuery.HighlightPostTag = "\u0002";
-        }
-
-        var snippetResult = (SearchResult<ChunkSearchDocument>)await client.Index(IndexName).SearchAsync<ChunkSearchDocument>(query, snippetQuery);
-
-        Dictionary<string, int> order = rankedParents.Select((p, i) => (p.ParentId, i)).ToDictionary(x => x.ParentId, x => x.i);
-        Dictionary<string, float> scoreByParent = rankedParents.ToDictionary(p => p.ParentId, p => (float)p.Score);
-
-        return snippetResult.Hits
-            .GroupBy(h => (h.ParentId, h.ParentType))
-            .Select(g => new ChunkSearchResult
-            {
-                ParentId = Guid.Parse(g.Key.ParentId),
-                ParentType = g.Key.ParentType,
-                MatchedChunks = g.OrderByDescending(c => c.RankingScore).Take(chunksPerParent)
-                    .Select(c => new MatchedChunk(crop ? (c.Formatted?.ChunkText ?? c.ChunkText) : c.ChunkText, c.StartChar, c.EndChar))
-                    .ToList(),
-                Score = scoreByParent[g.Key.ParentId]
-            })
-            .OrderBy(r => order[r.ParentId.ToString()])
-            .ToList();
+        return clauses.Count > 0 ? string.Join(" AND ", clauses) : null;
     }
 }
 
@@ -205,20 +233,57 @@ public class ChunkSearchDocument
 
     [JsonPropertyName("_rankingScore")]
     public double? RankingScore { get; set; }
-
-    [JsonPropertyName("_formatted")]
-    public FormattedChunk? Formatted { get; set; }
 }
 
-public class FormattedChunk
+/// <summary>A search hit: a passage of a resource (with a ParentId), or a person or organisation (without)</summary>
+public class ContentHit
+{
+    public required string Id { get; set; }
+    public string? ParentId { get; set; }
+
+    public string ChunkText { get; set; } = "";
+    public int? StartChar { get; set; }
+    public int? EndChar { get; set; }
+
+    public string? Description { get; set; }
+    public string? Occupation { get; set; }
+    public List<string> Aliases { get; set; } = [];
+
+    [JsonPropertyName("_formatted")]
+    public FormattedHit? Formatted { get; set; }
+
+    [JsonPropertyName("_rankingScore")]
+    public double? RankingScore { get; set; }
+
+    public string GetText(bool formatted) => formatted ? Formatted?.ChunkText ?? ChunkText : ChunkText;
+
+    /// <summary>What we know about a person or organisation besides the name, empty when that's nothing</summary>
+    public string GetProfile(bool formatted)
+    {
+        string? occupation = formatted ? Formatted?.Occupation ?? Occupation : Occupation;
+        string? description = formatted ? Formatted?.Description ?? Description : Description;
+        List<string> aliases = formatted ? Formatted?.Aliases ?? Aliases : Aliases;
+
+        return string.Join("\n", new[]
+        {
+            occupation,
+            aliases.Count > 0 ? $"Also known as: {string.Join(", ", aliases)}" : null,
+            description
+        }.Where(line => !string.IsNullOrWhiteSpace(line)));
+    }
+}
+
+public class FormattedHit
 {
     public string? ChunkText { get; set; }
+    public string? Description { get; set; }
+    public string? Occupation { get; set; }
+    public List<string>? Aliases { get; set; }
 }
 
 public class ChunkSearchResult
 {
     public required Guid ParentId { get; set; }
-    public required string ParentType { get; set; }
     public required List<MatchedChunk> MatchedChunks { get; set; }
     public required float Score { get; set; }
 }
@@ -227,7 +292,6 @@ public class ChunkParentRef
 {
     public required string Id { get; set; }
     public required string ParentId { get; set; }
-    public required string ParentType { get; set; }
 }
 
 public class ChunkVectorDoc

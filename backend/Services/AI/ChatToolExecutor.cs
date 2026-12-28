@@ -542,17 +542,21 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (!args.RootElement.TryGetProperty("id", out var idProp) || !Guid.TryParse(idProp.GetString(), out var itemId))
             return "Error: invalid or missing id";
 
-        string type = args.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
         string query = args.RootElement.TryGetProperty("query", out var q) ? q.GetString() ?? "" : "";
         if (string.IsNullOrWhiteSpace(query))
             return "Error: query is required";
 
-        if (type == "resource" && !(await GetProjectScopeAsync(projectService, context)).Allows(itemId))
+        // Checked before the project, since persons and organisations are open to every chat
+        LibraryItem? item = (await libraryService.GetLibraryItemsByIdsAsync([itemId])).FirstOrDefault();
+        if (item != null && item.Type != "resource")
+            return $"Error: this is a {item.Type}, which has no text to search. Use get_item_details for what's known about it.";
+        
+        if (!(await GetProjectScopeAsync(projectService, context)).Allows(itemId))
             return $"Error: this resource isn't in this project, and {LibraryOff}";
 
         await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_item_content", $"Searching item content: {query}");
 
-        List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, 1, [itemId], type, chunksPerParent: 8, crop: false);
+        List<LibraryItemWithChunks> results = await libraryService.SearchContentAsync(query, 1, [itemId], "resource", chunksPerParent: 8, crop: false);
         LibraryItemWithChunks? match = results.FirstOrDefault(r => r.Item.Id == itemId);
 
         if (match == null || match.MatchedChunks.Count == 0)
@@ -796,14 +800,14 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
 
         float[] embedding = await embeddingService.GenerateEmbedding(topic);
         List<LibraryItemWithChunks> resources = await libraryService.SearchContentAsync(topic, ExpertResourceLimit, onlyIds, "resource", chunksPerParent: 1, queryEmbedding: embedding);
-        List<LibraryItemWithChunks> profiles = await libraryService.SearchContentAsync(topic, ExpertProfileLimit, onlyIds, "person", chunksPerParent: 1, queryEmbedding: embedding);
+        List<(LibraryItem Person, float Score)> profiles = await libraryService.SearchPersonProfilesAsync(topic, embedding, ExpertProfileLimit, onlyIds);
 
         List<ExpertRanking.Hit> hits = [.. resources
             .Where(r => r.Score >= RelevanceThreshold)
             .Select(r => new ExpertRanking.Hit(r.Item.Id, r.Item.Name, r.Score, r.Item.PublicationDate))];
         Dictionary<Guid, (string Name, float Score)> profileMatches = profiles
             .Where(p => p.Score >= RelevanceThreshold)
-            .ToDictionary(p => p.Item.Id, p => (p.Item.Name, p.Score));
+            .ToDictionary(p => p.Person.Id, p => (p.Person.Name, p.Score));
 
         string where = onlyIds != null ? "this project" : projectItems != null ? "this project and the rest of the library" : "the library";
         if (hits.Count == 0 && profileMatches.Count == 0)

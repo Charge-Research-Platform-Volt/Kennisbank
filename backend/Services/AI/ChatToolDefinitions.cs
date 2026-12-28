@@ -68,17 +68,16 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction SearchItemContent = new(
         "search_item_content",
-        "Search within a specific library item's full indexed content and return up to 8 relevant passages, verbatim. Use this after search_library or get_item_details has identified a relevant item and you need more of it than the search result showed, or to read a hit listed under \"More matches\". Most useful for resources with full document text — persons and organisations have limited indexed content beyond their description.",
+        "Search within one library resource's full text and return up to 8 relevant passages, verbatim. Use this after search_library or get_item_details has identified a relevant resource and you need more of it than the search result showed, or to read a hit listed under \"More matches\". Persons and organisations have no text to search; use get_item_details for those.",
         new
         {
             type = "object",
             properties = new
             {
-                id = new { type = "string", description = "Item UUID" },
-                type = new { type = "string", @enum = new[] { "resource", "person", "organisation" }, description = "Item type" },
-                query = new { type = "string", description = "What to search for within the item's content" }
+                id = new { type = "string", description = "Resource UUID" },
+                query = new { type = "string", description = "What to search for within the resource's text" }
             },
-            required = new[] { "id", "type", "query" },
+            required = new[] { "id", "query" },
             additionalProperties = false
         }
     );

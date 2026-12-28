@@ -35,6 +35,19 @@ public class LibraryService(DatabaseContext db, LibrarySearchIndexService librar
             .ToList();
     }
 
+    /// <summary>
+    /// Persons whose occupation or description fits the topic, best first
+    /// </summary>
+    public async Task<List<(LibraryItem Person, float Score)>> SearchPersonProfilesAsync(string topic, float[] queryEmbedding, int limit, Guid[]? onlyIds = null)
+    {
+        List<(Guid Id, float Score)> hits = await librarySearchIndexService.SearchPersonProfilesAsync(topic, queryEmbedding, limit, onlyIds);
+
+        Guid[] ids = [.. hits.Select(h => h.Id)];
+        Dictionary<Guid, LibraryItem> persons = await db.LibraryItems.Where(i => ids.Contains(i.Id)).ToDictionaryAsync(i => i.Id);
+
+        return [.. hits.Where(h => persons.ContainsKey(h.Id)).Select(h => (persons[h.Id], h.Score))];
+    }
+
     public async Task<LibraryResult> GetLibraryAsync(LibraryRequest request)
     {
         Dictionary<string, object?> filters = BuildFilters(request.FilterOptions);

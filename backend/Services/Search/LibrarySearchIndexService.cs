@@ -15,7 +15,7 @@ namespace KnowledgeBank.Services.Search;
 public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearchClient federatedSearchClient, IDbContextFactory<DatabaseContext> dbFactory)
 {
     private const string DocumentsIndex = "documents";
-    private const string EntitiesIndex = "entities";
+    internal const string EntitiesIndex = "entities";
 
     private static readonly string[] EntityTypes = ["person", "organisation"];
 
@@ -28,7 +28,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
                 filterable: ["type", "typeId", "journalId", "tagIds", "regionIds", "publicationDateTimestamp"]),
             ConfigureAsync(EntitiesIndex,
                 searchable: ["name", "aliases", "description", "occupation", "website", "emailAddress"],
-                filterable: ["type"])
+                filterable: ["type", "id", "hasProfile", "parentId"])
         );
     }
 
@@ -228,6 +228,8 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
                 Filter = targets[0].Filter,
                 Vector = vector,
                 Hybrid = hybrid,
+                // Without a full match, a name keeps its rarest words, so "Chris P. Bacon" finds the other Bacons, not every Chris
+                MatchingStrategy = targets[0].Index == EntitiesIndex ? "frequency" : null,
                 ShowRankingScore = true,
                 Offset = offset,
                 Limit = limit
@@ -240,6 +242,28 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
             targets.Select(t => new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, Vector = vector, Hybrid = hybrid }), offset, limit);
 
         return (merged.Hits, merged.EstimatedTotalHits);
+    }
+
+    /// <summary>
+    /// Persons whose occupation or description fits the query. Most persons are only a name, which says nothing about
+    /// what they know, so those are left out
+    /// </summary>
+    public async Task<List<(Guid Id, float Score)>> SearchPersonProfilesAsync(string query, float[] queryEmbedding, int limit, Guid[]? onlyIds = null)
+    {
+        string filter = "type = \"person\" AND hasProfile = true";
+        if (onlyIds?.Length > 0) filter += $" AND {BuildInClause("id", [.. onlyIds.Select(id => id.ToString())])}";
+
+        var result = (SearchResult<LibraryHit>)await client.Index(EntitiesIndex).SearchAsync<LibraryHit>(query, new SearchQuery
+        {
+            Filter = filter,
+            Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
+            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
+            AttributesToSearchOn = ["description", "occupation"],
+            ShowRankingScore = true,
+            Limit = limit
+        });
+
+        return [.. result.Hits.Select(h => (Guid.Parse(h.Id), (float)(h.RankingScore ?? 0)))];
     }
 
     /// <summary>How many items of each type match, whatever types are selected</summary>
@@ -327,7 +351,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
             ? string.Join(" AND ", ids.Select(id => $"{field} = \"{id}\""))
             : BuildInClause(field, ids);
 
-    private static string BuildInClause(string field, string[] ids)
+    internal static string BuildInClause(string field, string[] ids)
         => $"{field} IN [{string.Join(", ", ids.Select(id => $"\"{id}\""))}]";
 }
 
@@ -356,6 +380,8 @@ public class EntitySearchDocument
     public string? Description { get; set; }
     public List<string> Aliases { get; set; } = [];
     public string? Occupation { get; set; }
+    /// <summary>Whether there's more to it than a name</summary>
+    public bool HasProfile => !string.IsNullOrWhiteSpace(Description) || !string.IsNullOrWhiteSpace(Occupation);
     public string? Website { get; set; }
     public string? EmailAddress { get; set; }
 

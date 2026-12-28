@@ -53,7 +53,6 @@ public class AttachmentChunkSearchIndexService(MeilisearchClient client)
         var result = (SearchResult<AttachmentChunkDocument>)await client.Index(IndexName).SearchAsync<AttachmentChunkDocument>(query, searchQuery);
 
         return [.. result.Hits
-            .OrderByDescending(h => h.RankingScore)
             .Select(h => new MatchedChunk(h.ChunkText, h.StartChar, h.EndChar))];
     }
 }

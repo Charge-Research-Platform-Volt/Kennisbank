@@ -334,21 +334,8 @@ public class AdminController(
 
             await chunkSearchIndexService.IndexChunksAsync(resourceChunkDocs);
 
-            var entityChunks = await db.EntityChunks.Where(c => c.Embedding != null).ToListAsync();
-            logger.Information("Reindexing {Count} entity chunks", entityChunks.Count);
-            var personIds = (await db.Persons.Select(p => p.Id).ToListAsync()).ToHashSet();
-            var entityChunkDocs = entityChunks.Select(c => new ChunkSearchDocument
-            {
-                Id = c.Id.ToString(),
-                ParentId = c.EntityId.ToString(),
-                ParentType = personIds.Contains(c.EntityId) ? "person" : "organisation",
-                ChunkType = c.ChunkType.ToString(),
-                ChunkPart = c.ChunkPart,
-                ChunkText = c.ChunkText,
-                Vectors = new() { ["default"] = c.Embedding!.ToArray() }
-            });
-
-            await chunkSearchIndexService.IndexChunksAsync(entityChunkDocs);
+            // Chunks whose resource is gone, and those of persons and organisations from before they had their own index
+            await chunkSearchIndexService.DeleteOrphanedAsync([.. await db.Resources.Select(r => r.Id).ToListAsync(token)]);
 
             var projectDocumentChunks = await db.ProjectDocumentChunks
                 .AsNoTracking()
@@ -446,7 +433,7 @@ public class AdminController(
         int orphanedEntityChunks = await db.EntityChunks.Where(c => !entityIds.Contains(c.EntityId)).ExecuteDeleteAsync();
 
         logger.Information("Cleaning up orphaned chunks index documents");
-        int chunksIndexOrphans = await chunkSearchIndexService.DeleteOrphanedAsync(resourceIds, entityIds);
+        int chunksIndexOrphans = await chunkSearchIndexService.DeleteOrphanedAsync(resourceIds);
 
         logger.Information("Cleaning up orphaned library index documents");
         int libraryIndexOrphans = await librarySearchIndexService.DeleteOrphanedAsync(resourceIds, entityIds);
