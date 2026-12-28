@@ -16,7 +16,7 @@ public class ChunkSearchIndexService(MeilisearchClient client)
 
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(["chunkText"]),
-            index.UpdateFilterableAttributesAsync(["parentId", "parentType", "chunkType"]),
+            index.UpdateFilterableAttributesAsync(["parentId", "parentType", "chunkType", "isReference"]),
             index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
             {
                 ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
@@ -195,6 +195,8 @@ public class ChunkSearchDocument
     public required string ChunkType { get; set; }
     public required int ChunkPart { get; set; }
     public required string ChunkText { get; set; }
+    /// <summary>A list of references or notes, so a search can leave it out</summary>
+    public bool IsReference => ChunkType == nameof(Services.AI.ChunkType.ContentText) && ReferencePassages.IsReferenceList(ChunkText);
     public int? StartChar { get; set; }
     public int? EndChar { get; set; }
 

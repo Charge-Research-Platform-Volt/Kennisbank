@@ -8,20 +8,38 @@ using Microsoft.EntityFrameworkCore;
 
 namespace KnowledgeBank.Services.Search;
 
-public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFactory<DatabaseContext> dbFactory)
+/// <summary>
+/// The library's items in two indexes: resources in "documents", persons and organisations in "entities". Their fields,
+/// filters and semantic scores differ, and Meilisearch's settings are per index
+/// </summary>
+public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearchClient federatedSearchClient, IDbContextFactory<DatabaseContext> dbFactory)
 {
-    private const string IndexName = "library";
+    private const string DocumentsIndex = "documents";
+    private const string EntitiesIndex = "entities";
+
+    private static readonly string[] EntityTypes = ["person", "organisation"];
 
     public async Task EnsureIndexConfiguredAsync()
     {
-        await client.CreateIndexAsync(IndexName, "id");
-        Meilisearch.Index index = client.Index(IndexName);
+        await Task.WhenAll(
+            // The order matters: a match in title counts more than one in the description, and headings count least
+            ConfigureAsync(DocumentsIndex,
+                searchable: ["title", "description", "headings"],
+                filterable: ["type", "typeId", "journalId", "tagIds", "regionIds", "publicationDateTimestamp"]),
+            ConfigureAsync(EntitiesIndex,
+                searchable: ["name", "aliases", "description", "occupation", "website", "emailAddress"],
+                filterable: ["type"])
+        );
+    }
 
+    private async Task ConfigureAsync(string indexName, string[] searchable, string[] filterable)
+    {
+        await client.CreateIndexAsync(indexName, "id");
+        Meilisearch.Index index = client.Index(indexName);
 
         await Task.WhenAll(
-            index.UpdateSearchableAttributesAsync(["name", "aliases", "description", "occupation", "website", "emailAddress"]),
-            index.UpdateFilterableAttributesAsync(["type", "typeId", "journalId", "tagIds", "regionIds", "publicationDateTimestamp"]),
-            index.UpdateSortableAttributesAsync(["createdOnTimestamp", "name", "publicationDateTimestamp"]),
+            index.UpdateSearchableAttributesAsync(searchable),
+            index.UpdateFilterableAttributesAsync(filterable),
             index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
             {
                 ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
@@ -29,9 +47,12 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
         );
     }
 
-    public async Task UpdateVectorAsync(Guid id, float[] vector)
+    public Task UpdateResourceVectorAsync(Guid id, float[] vector) => UpdateVectorAsync(DocumentsIndex, id, vector);
+    public Task UpdateEntityVectorAsync(Guid id, float[] vector) => UpdateVectorAsync(EntitiesIndex, id, vector);
+
+    private async Task UpdateVectorAsync(string indexName, Guid id, float[] vector)
     {
-        await client.Index(IndexName).UpdateDocumentsAsync(new[]
+        await client.Index(indexName).UpdateDocumentsAsync(new[]
         {
             new { id = id.ToString(), _vectors = new Dictionary<string, float[]> { ["default"] = vector }}
         });
@@ -48,7 +69,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
 
         if (resource == null || resource.Trashed)
         {
-            await DeleteAsync(id);
+            await client.Index(DocumentsIndex).DeleteOneDocumentAsync(id.ToString());
             return;
         }
 
@@ -57,23 +78,31 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
             .Select(c => c.Embedding!.ToArray())
             .FirstOrDefaultAsync();
 
-        LibrarySearchDocument doc = new()
+        string? text = await db.ResourceTexts.Where(t => t.ResourceId == id).Select(t => t.Text).FirstOrDefaultAsync();
+
+        DocumentSearchDocument doc = new()
         {
             Id = resource.Id.ToString(),
-            Name = resource.Title,
+            Title = resource.Title,
             Description = resource.Description,
-            Type = "resource",
+            Headings = GetSearchableHeadings(text),
             TypeId = resource.TypeId?.ToString(),
             JournalId = resource.JournalId?.ToString(),
             TagIds = resource.ResourceTagRelations?.Select(r => r.TagId.ToString()).ToArray() ?? [],
             RegionIds = resource.ResourceRegionRelations?.Select(r => r.RegionId.ToString()).ToArray() ?? [],
             PublicationDateTimestamp = resource.PublicationDate.HasValue ? new DateTimeOffset(resource.PublicationDate.Value).ToUnixTimeSeconds() : null,
-            CreatedOnTimestamp = new DateTimeOffset(resource.CreatedOn).ToUnixTimeSeconds(),
             Vectors = new() { ["default"] = vector }
         };
 
-        await client.Index(IndexName).AddDocumentsAsync([doc]);
+        await client.Index(DocumentsIndex).AddDocumentsAsync([doc]);
     }
+
+    /// <summary>A text's own headings, each once.</summary>
+    internal static string[] GetSearchableHeadings(string? text)
+        => string.IsNullOrEmpty(text) ? [] : [.. IngestionService.FindHeadings(text)
+            .Select(h => h.Heading.Trim(' ', '*', '_'))
+            .Where(h => h.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)];
 
     public async Task SyncPersonAsync(Guid id)
     {
@@ -83,31 +112,21 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
 
         if (person == null || person.Trashed)
         {
-            await DeleteAsync(id);
+            await DeleteEntityAsync(id);
             return;
         }
 
-        float[]? vector = await db.EntityChunks
-            .Where(c => c.EntityId == id && c.ChunkType == ChunkType.MetaData && c.Embedding != null)
-            .Select(c => c.Embedding!.ToArray())
-            .FirstOrDefaultAsync();
-
-        LibrarySearchDocument doc = new()
+        await client.Index(EntitiesIndex).AddDocumentsAsync([new EntitySearchDocument 
         {
             Id = person.Id.ToString(),
+            Type = "person",
             Name = person.Name,
             Description = person.Description,
             Aliases = person.Aliases,
             Occupation = person.Occupation,
             EmailAddress = person.EmailAddress,
-            Type = "person",
-            TagIds = [],
-            RegionIds = [],
-            CreatedOnTimestamp = new DateTimeOffset(person.CreatedOn).ToUnixTimeSeconds(),
-            Vectors = new() { ["default"] = vector }
-        };
-
-        await client.Index(IndexName).AddDocumentsAsync([doc]);
+            Vectors = new () { ["default"] = await GetEntityVectorAsync(db, id) }
+        }]);
     }
 
     public async Task SyncOrganisationAsync(Guid id)
@@ -118,37 +137,36 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
 
         if (org == null || org.Trashed)
         {
-            await DeleteAsync(id);
+            await DeleteEntityAsync(id);
             return;
         }
 
-        float[]? vector = await db.EntityChunks
-            .Where(c => c.EntityId == id && c.ChunkType == ChunkType.MetaData && c.Embedding != null)
-            .Select(c => c.Embedding!.ToArray())
-            .FirstOrDefaultAsync();
-
-        LibrarySearchDocument doc = new()
+        await client.Index(EntitiesIndex).AddDocumentsAsync([new EntitySearchDocument 
         {
             Id = org.Id.ToString(),
+            Type = "organisation",
             Name = org.Name,
             Description = org.Description,
             Aliases = org.Aliases,
             Website = org.Website,
             EmailAddress = org.EmailAddress,
-            Type = "organisation",
-            TagIds = [],
-            RegionIds = [],
-            CreatedOnTimestamp = new DateTimeOffset(org.CreatedOn).ToUnixTimeSeconds(),
-            Vectors = new() { ["default"] = vector }
-        };
-
-        await client.Index(IndexName).AddDocumentsAsync([doc]);
+            Vectors = new() { ["default"] = await GetEntityVectorAsync(db, id) }
+        }]);
     }
 
-    public async Task DeleteAsync(Guid id)
-        => await client.Index(IndexName).DeleteOneDocumentAsync(id.ToString());
+    private static Task<float[]?> GetEntityVectorAsync(DatabaseContext db, Guid id)
+        => db.EntityChunks
+            .Where(c => c.EntityId == id && c.ChunkType == ChunkType.MetaData && c.Embedding != null)
+            .Select(c => c.Embedding!.ToArray())
+            .FirstOrDefaultAsync();
 
-    public async Task<int> DeleteOrphanedAsync(HashSet<Guid> validIds)
+    public async Task DeleteEntityAsync(Guid id)
+        => await client.Index(EntitiesIndex).DeleteOneDocumentAsync(id.ToString());
+
+    public async Task<int> DeleteOrphanedAsync(HashSet<Guid> validResourceIds, HashSet<Guid> validEntityIds)
+        => await DeleteOrphanedAsync(DocumentsIndex, validResourceIds) + await DeleteOrphanedAsync(EntitiesIndex, validEntityIds);
+
+    private async Task<int> DeleteOrphanedAsync(string indexName, HashSet<Guid> validIds)
     {
         List<LibraryIdRef> all = [];
         int offset = 0;
@@ -156,7 +174,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
 
         while (true)
         {
-            var page = await client.Index(IndexName).GetDocumentsAsync<LibraryIdRef>(new DocumentsQuery
+            var page = await client.Index(indexName).GetDocumentsAsync<LibraryIdRef>(new DocumentsQuery
             {
                 Limit = pageSize,
                 Offset = offset,
@@ -177,100 +195,111 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
 
         if (orphanIds.Count == 0) return 0;
 
-        await client.Index(IndexName).DeleteDocumentsAsync(orphanIds);
+        await client.Index(indexName).DeleteDocumentsAsync(orphanIds);
         return orphanIds.Count;
     }
 
     public async Task<(Guid[] Ids, int TotalCount)> SearchAsync(string query, LibraryFilterOptions? filterOptions, int page, int pageSize, float[]? queryEmbedding = null)
     {
-        var searchQuery = new SearchQuery
-        {
-            Filter = BuildFilterExpressions(filterOptions),
-            Limit = pageSize,
-            Offset = (page - 1) * pageSize
-        };
-
-        if (queryEmbedding != null)
-        {
-            searchQuery.Vector = Array.ConvertAll(queryEmbedding, v => (double)v);
-            searchQuery.Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) };
-        }
-
-        var result = (SearchResult<LibrarySearchDocument>)await client.Index(IndexName).SearchAsync<LibrarySearchDocument>(query, searchQuery);
-
-        Guid[] ids = [.. result.Hits.Select(h => Guid.Parse(h.Id))];
-        return (ids, result.EstimatedTotalHits);
+        var (hits, totalCount) = await SearchIndexesAsync(query, filterOptions, (page - 1) * pageSize, pageSize, queryEmbedding);
+        return ([.. hits.Select(h => Guid.Parse(h.Id))], totalCount);
     }
 
     public async Task<List<(Guid Id, string Type, float Score)>> SearchWithScoresAsync(string query, LibraryFilterOptions? filterOptions, int limit, float[]? queryEmbedding = null)
     {
-        var searchQuery = new SearchQuery
-        {
-            Filter = BuildFilterExpressions(filterOptions),
-            ShowRankingScore = true,
-            Limit = limit
-        };
-
-        if (queryEmbedding != null)
-        {
-            searchQuery.Vector = Array.ConvertAll(queryEmbedding, v => (double)v);
-            searchQuery.Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) };
-        }
-
-        var result = (SearchResult<LibrarySearchDocument>)await client.Index(IndexName).SearchAsync<LibrarySearchDocument>(query, searchQuery);
-
-        return result.Hits
-            .Select(h => (Guid.Parse(h.Id), h.Type, (float)(h.RankingScore ?? 0)))
-            .ToList();
+        var (hits, _) = await SearchIndexesAsync(query, filterOptions, 0, limit, queryEmbedding);
+        return [.. hits.Select(h => (Guid.Parse(h.Id), h.Type, (float)(h.RankingScore ?? 0)))];
     }
 
+    /// <summary>
+    /// Searches the indexes that hold the wanted types. When that's both, Meilisearch merges them into one ranked list
+    /// </summary>
+    private async Task<(IReadOnlyCollection<LibraryHit> Hits, int TotalCount)> SearchIndexesAsync(string query, LibraryFilterOptions? filterOptions, int offset, int limit, float[]? queryEmbedding)
+    {
+        List<(string Index, string? Filter)> targets = GetTargets(filterOptions);
+
+        double[]? vector = queryEmbedding == null ? null : Array.ConvertAll(queryEmbedding, v => (double)v);
+        HybridSearch? hybrid = queryEmbedding == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) };
+
+        if (targets.Count == 1)
+        {
+            var single = (SearchResult<LibraryHit>)await client.Index(targets[0].Index).SearchAsync<LibraryHit>(query, new SearchQuery
+            {
+                Filter = targets[0].Filter,
+                Vector = vector,
+                Hybrid = hybrid,
+                ShowRankingScore = true,
+                Offset = offset,
+                Limit = limit
+            });
+
+            return (single.Hits, single.EstimatedTotalHits);
+        }
+
+        FederatedSearchResult<LibraryHit> merged = await federatedSearchClient.SearchAsync<LibraryHit>(
+            targets.Select(t => new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, Vector = vector, Hybrid = hybrid }), offset, limit);
+
+        return (merged.Hits, merged.EstimatedTotalHits);
+    }
+
+    /// <summary>How many items of each type match, whatever types are selected</summary>
     public async Task<Dictionary<string, int>> GetTypeFacetsAsync(string query, LibraryFilterOptions? filterOptions)
     {
-        LibraryFilterOptions? facetFilterOptions = filterOptions == null ? null : new LibraryFilterOptions
-        {
-            PubdateMin = filterOptions.PubdateMin,
-            PubdateMax = filterOptions.PubdateMax,
-            TagFilter = filterOptions.TagFilter,
-            TagFilterMode = filterOptions.TagFilterMode,
-            RegionFilter = filterOptions.RegionFilter,
-            RegionFilterMode = filterOptions.RegionFilterMode,
-            ResourceTypeFilter = filterOptions.ResourceTypeFilter,
-            JournalFilter = filterOptions.JournalFilter
-        };
+        var counts = await Task.WhenAll(
+            CountTypesAsync(DocumentsIndex, query, BuildDocumentFilter(filterOptions)),
+            CountTypesAsync(EntitiesIndex, query, null)
+        );
 
-        var result = (SearchResult<LibrarySearchDocument>)await client.Index(IndexName).SearchAsync<LibrarySearchDocument>(query, new SearchQuery
+        return counts.SelectMany(c => c).ToDictionary(kv => kv.Key, kv => kv.Value);
+    }
+
+    private async Task<IReadOnlyDictionary<string, int>> CountTypesAsync(string indexName, string query, string? filter)
+    {
+        var result = (SearchResult<LibraryHit>)await client.Index(indexName).SearchAsync<LibraryHit>(query, new SearchQuery
         {
-            Filter = BuildFilterExpressions(facetFilterOptions),
+            Filter = filter,
             Facets = ["type"],
             Limit = 0
         });
 
         return result.FacetDistribution != null && result.FacetDistribution.TryGetValue("type", out var distribution)
-            ? distribution.ToDictionary(kv => kv.Key, kv => kv.Value)
-            : [];
+            ? distribution
+            : new Dictionary<string, int>();
     }
 
-    // Filter values come straight from the request and are inserted into the filter string, so only
-    // known types and well-formed GUIDs are allowed through
-    private static readonly HashSet<string> KnownTypes = ["resource", "person", "organisation"];
+    /// <summary>The indexes to search for the wanted types, each with its own filter. No (known) types means everything</summary>
+    internal static List<(string Index, string? Filter)> GetTargets(LibraryFilterOptions? options)
+    {
+        string[] types = options?.TypeFilter?.Where(t => t == "resource" || EntityTypes.Contains(t)).Distinct().ToArray() ?? [];
+        string[] entityTypes = [.. types.Where(EntityTypes.Contains)];
 
-    private static string[] ValidIds(string[]? ids) =>
-        ids?.Select(id => Guid.TryParse(id, out Guid guid) ? guid.ToString() : null).OfType<string>().ToArray() ?? [];
+        List<(string Index, string? Filter)> targets = [];
 
-    internal static string? BuildFilterExpressions(LibraryFilterOptions? options)
+        if (types.Length == 0 || types.Contains("resource"))
+            targets.Add((DocumentsIndex, BuildDocumentFilter(options)));
+
+        if (types.Length == 0 || entityTypes.Length > 0)
+            targets.Add((EntitiesIndex, entityTypes.Length == 1 ? $"type = \"{entityTypes[0]}\"" : null));
+
+        return targets;
+    }
+
+    // Filter values come straight from the request and are inserted into the filter string, so only well-formed GUIDs
+    // are allowed through
+    private static string[] ValidIds(string[]? ids)
+        => ids?.Select(id => Guid.TryParse(id, out Guid guid) ? guid.ToString() : null).OfType<string>().ToArray() ?? [];
+
+    /// <summary>The filters on dates, tags, regions, types, and journals. Only resources have those, so persons and organisations always pass</summary>
+    internal static string? BuildDocumentFilter(LibraryFilterOptions? options)
     {
         if (options == null) return null;
 
         List<string> clauses = [];
 
-        string[] types = options.TypeFilter?.Where(KnownTypes.Contains).ToArray() ?? [];
         string[] tagIds = ValidIds(options.TagFilter);
         string[] regionIds = ValidIds(options.RegionFilter);
         string[] resourceTypeIds = ValidIds(options.ResourceTypeFilter);
         string[] journalIds = ValidIds(options.JournalFilter);
-
-        if (types.Length > 0)
-            clauses.Add($"type IN [{string.Join(", ", types.Select(t => $"\"{t}\""))}]");
 
         if (!string.IsNullOrEmpty(options.PubdateMin) && DateTime.TryParse(options.PubdateMin, out var minDate))
             clauses.Add($"(publicationDateTimestamp IS NULL OR publicationDateTimestamp >= {new DateTimeOffset(DateTime.SpecifyKind(minDate, DateTimeKind.Utc)).ToUnixTimeSeconds()})");
@@ -285,43 +314,60 @@ public class LibrarySearchIndexService(MeilisearchClient client, IDbContextFacto
             clauses.Add(BuildRelationClause("regionIds", regionIds, options.RegionFilterMode));
 
         if (resourceTypeIds.Length > 0)
-            clauses.Add($"(type != \"resource\" OR typeId IN [{string.Join(", ", resourceTypeIds.Select(t => $"\"{t}\""))}])");
+            clauses.Add(BuildInClause("typeId", resourceTypeIds));
 
         if (journalIds.Length > 0)
-            clauses.Add($"(type != \"resource\" OR journalId IN [{string.Join(", ", journalIds.Select(t => $"\"{t}\""))}])");
+            clauses.Add(BuildInClause("journalId", journalIds));
 
         return clauses.Count > 0 ? string.Join(" AND ", clauses) : null;
     }
-    
-    private static string BuildRelationClause(string field, string[] ids, string? mode)
-    {
-        string relation = mode?.Equals("all", StringComparison.OrdinalIgnoreCase) == true
-            ? string.Join(" AND ", ids.Select(id => $"{field} = \"{id}\""))
-            : $"{field} IN [{string.Join(", ", ids.Select(id => $"\"{id}\""))}]";
 
-        return $"(type != \"resource\" OR {relation})";
-    }
+    private static string BuildRelationClause(string field, string[] ids, string? mode)
+        => mode?.Equals("all", StringComparison.OrdinalIgnoreCase) == true
+            ? string.Join(" AND ", ids.Select(id => $"{field} = \"{id}\""))
+            : BuildInClause(field, ids);
+
+    private static string BuildInClause(string field, string[] ids)
+        => $"{field} IN [{string.Join(", ", ids.Select(id => $"\"{id}\""))}]";
 }
 
-public class LibrarySearchDocument
+public class DocumentSearchDocument
 {
     public required string Id { get; set; }
+    public string Type => "resource";
+    public required string Title { get; set; }
+    public string? Description { get; set; }
+    public string[] Headings { get; set; } = [];
+    public string? TypeId { get; set; }
+    public string? JournalId { get; set; }
+    public string[] TagIds { get; set; } = [];
+    public string[] RegionIds { get; set; } = [];
+    public long? PublicationDateTimestamp { get; set; }
+
+    [JsonPropertyName("_vectors")]
+    public Dictionary<string, float[]?> Vectors { get; set; } = [];
+}
+
+public class EntitySearchDocument
+{
+    public required string Id { get; set; }
+    public required string Type { get; set; }
     public required string Name { get; set; }
     public string? Description { get; set; }
     public List<string> Aliases { get; set; } = [];
     public string? Occupation { get; set; }
     public string? Website { get; set; }
     public string? EmailAddress { get; set; }
-    public required string Type { get; set; }
-    public string? TypeId { get; set; }
-    public string? JournalId { get; set; }
-    public string[] TagIds { get; set; } = [];
-    public string[] RegionIds { get; set; } = [];
-    public long? PublicationDateTimestamp { get; set; }
-    public long CreatedOnTimestamp { get; set; }
 
     [JsonPropertyName("_vectors")]
     public Dictionary<string, float[]?> Vectors { get; set; } = [];
+}
+
+/// <summary>What a search in either index returns, the rest comes from Postgres</summary>
+public class LibraryHit
+{
+    public required string Id { get; set; }
+    public required string Type { get; set; }
 
     [JsonPropertyName("_rankingScore")]
     public double? RankingScore { get; set; }

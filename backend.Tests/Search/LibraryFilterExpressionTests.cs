@@ -8,7 +8,7 @@ public class LibraryFilterExpressionTests
     private const string Tag1 = "3f2b1c4e-9a7d-4b2e-8f1a-0c9d8e7f6a5b";
     private const string Tag2 = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
-    private static string? Build(LibraryFilterOptions? options) => LibrarySearchIndexService.BuildFilterExpressions(options);
+    private static string? Build(LibraryFilterOptions? options) => LibrarySearchIndexService.BuildDocumentFilter(options);
 
     [Fact]
     public void NullOrEmptyOptions_ProduceNoFilter()
@@ -19,8 +19,29 @@ public class LibraryFilterExpressionTests
     }
 
     [Fact]
-    public void TypeFilter_BecomesInClause()
-        => Assert.Equal("type IN [\"resource\", \"person\"]", Build(new LibraryFilterOptions { TypeFilter = ["resource", "person"] }));
+    public void NoTypeFilter_SearchesBothIndexes()
+    {
+        Assert.Equal([("documents", null), ("entities", null)], LibrarySearchIndexService.GetTargets(null));
+        Assert.Equal([("documents", null), ("entities", null)], LibrarySearchIndexService.GetTargets(new LibraryFilterOptions { TypeFilter = [] }));
+    }
+
+    [Fact]
+    public void TypeFilter_PicksTheIndexesThatHoldThoseTypes()
+    {
+        Assert.Equal([("documents", null)], Targets("resource"));
+        Assert.Equal([("entities", "type = \"person\"")], Targets("person"));
+        Assert.Equal([("entities", null)], Targets("person", "organisation"));
+        Assert.Equal([("documents", null), ("entities", "type = \"organisation\"")], Targets("resource", "organisation"));
+    }
+
+    [Fact]
+    public void ResourceFilters_OnlyApplyToTheDocumentsIndex()
+        => Assert.Equal(
+            [("documents", $"tagIds IN [\"{Tag1}\"]"), ("entities", null)],
+            LibrarySearchIndexService.GetTargets(new LibraryFilterOptions { TagFilter = [Tag1] }));
+
+    private static List<(string Index, string? Filter)> Targets(params string[] types)
+        => LibrarySearchIndexService.GetTargets(new LibraryFilterOptions { TypeFilter = types });
 
     [Fact]
     public void PublicationDateBounds_KeepItemsWithoutADate()
@@ -38,40 +59,40 @@ public class LibraryFilterExpressionTests
         => Assert.Null(Build(new LibraryFilterOptions { PubdateMin = "not a date" }));
 
     [Fact]
-    public void TagFilter_AnyMode_MatchesAnyTag_AndOnlyRestrictsResources()
+    public void TagFilter_AnyMode_MatchesAnyTag()
         => Assert.Equal(
-            $"(type != \"resource\" OR tagIds IN [\"{Tag1}\", \"{Tag2}\"])",
+            $"tagIds IN [\"{Tag1}\", \"{Tag2}\"]",
             Build(new LibraryFilterOptions { TagFilter = [Tag1, Tag2], TagFilterMode = "any" }));
 
     [Fact]
     public void TagFilter_AllMode_RequiresEveryTag()
         => Assert.Equal(
-            $"(type != \"resource\" OR tagIds = \"{Tag1}\" AND tagIds = \"{Tag2}\")",
+            $"tagIds = \"{Tag1}\" AND tagIds = \"{Tag2}\"",
             Build(new LibraryFilterOptions { TagFilter = [Tag1, Tag2], TagFilterMode = "ALL" }));
 
     [Fact]
     public void RegionFilter_UsesRegionIds()
         => Assert.Equal(
-            $"(type != \"resource\" OR regionIds IN [\"{Tag1}\"])",
+            $"regionIds IN [\"{Tag1}\"]",
             Build(new LibraryFilterOptions { RegionFilter = [Tag1] }));
 
     [Fact]
-    public void ResourceTypeAndJournalFilters_OnlyRestrictResources()
+    public void ResourceTypeAndJournalFilters_UseTheirOwnFields()
     {
         Assert.Equal(
-            $"(type != \"resource\" OR typeId IN [\"{Tag1}\"])",
+            $"typeId IN [\"{Tag1}\"]",
             Build(new LibraryFilterOptions { ResourceTypeFilter = [Tag1] }));
 
         Assert.Equal(
-            $"(type != \"resource\" OR journalId IN [\"{Tag1}\"])",
+            $"journalId IN [\"{Tag1}\"]",
             Build(new LibraryFilterOptions { JournalFilter = [Tag1] }));
     }
 
     [Fact]
     public void MultipleFilters_AreJoinedWithAnd()
         => Assert.Equal(
-            $"type IN [\"resource\"] AND (type != \"resource\" OR tagIds IN [\"{Tag1}\"])",
-            Build(new LibraryFilterOptions { TypeFilter = ["resource"], TagFilter = [Tag1] }));
+            $"tagIds IN [\"{Tag1}\"] AND journalId IN [\"{Tag2}\"]",
+            Build(new LibraryFilterOptions { TagFilter = [Tag1], JournalFilter = [Tag2] }));
 
     // Filter values come straight from the request, so anything that isn't a GUID (or a known type)
     // must never reach the Meilisearch filter string.
@@ -95,14 +116,12 @@ public class LibraryFilterExpressionTests
     [Fact]
     public void InvalidIds_AreDropped_ValidOnesKept()
         => Assert.Equal(
-            $"(type != \"resource\" OR tagIds IN [\"{Tag1}\"])",
+            $"tagIds IN [\"{Tag1}\"]",
             Build(new LibraryFilterOptions { TagFilter = ["garbage", Tag1] }));
 
     [Theory]
     [InlineData("banana")]
     [InlineData("resource\"] OR type IN [\"person")]
     public void UnknownTypes_AreDropped(string invalid)
-        => Assert.Equal(
-            "type IN [\"organisation\"]",
-            Build(new LibraryFilterOptions { TypeFilter = [invalid, "organisation"] }));
+        => Assert.Equal([("entities", "type = \"organisation\"")], Targets(invalid, "organisation"));
 }

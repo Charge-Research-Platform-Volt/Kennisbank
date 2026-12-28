@@ -370,12 +370,6 @@ public class AdminController(
                     Vectors = new() { ["default"] = c.Embedding!.ToArray() }
                 }));
 
-            await RunBoundedAsync(resourceChunks.Where(c => c.ChunkType == ChunkType.MetaData).ToList(), 10, async c =>
-                await searchIndexService.UpdateVectorAsync(c.ResourceId, c.Embedding!.ToArray()), token);
-
-            await RunBoundedAsync(entityChunks.Where(c => c.ChunkType == ChunkType.MetaData).ToList(), 10, async c =>
-                await searchIndexService.UpdateVectorAsync(c.EntityId, c.Embedding!.ToArray()), token);
-
             var taxonomySearchIndexService = scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>();
             var tagService = scope.ServiceProvider.GetRequiredService<TagService>();
             var regionService = scope.ServiceProvider.GetRequiredService<RegionService>();
@@ -455,8 +449,7 @@ public class AdminController(
         int chunksIndexOrphans = await chunkSearchIndexService.DeleteOrphanedAsync(resourceIds, entityIds);
 
         logger.Information("Cleaning up orphaned library index documents");
-        HashSet<Guid> libraryValidIds = resourceIds.Concat(entityIds).ToHashSet();
-        int libraryIndexOrphans = await librarySearchIndexService.DeleteOrphanedAsync(libraryValidIds);
+        int libraryIndexOrphans = await librarySearchIndexService.DeleteOrphanedAsync(resourceIds, entityIds);
 
         logger.Information("Cleaning up orphaned taxonomy index documents");
         HashSet<Guid> tagIds = (await db.Tags.Select(t => t.Id).ToListAsync()).ToHashSet();

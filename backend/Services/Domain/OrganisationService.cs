@@ -308,7 +308,7 @@ public class OrganisationService(DatabaseContext db, LibrarySearchIndexService l
         db.Organisations.Remove(removeOrg);
         await db.SaveChangesAsync();
         await transaction.CommitAsync();
-        await librarySearchIndexService.DeleteAsync(removeId);
+        await librarySearchIndexService.DeleteEntityAsync(removeId);
         await vectorStore.DeletePointsByEntityIdAsync(removeId);
     }
 

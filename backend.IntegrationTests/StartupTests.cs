@@ -58,7 +58,7 @@ public class StartupTests(KennisbankFixture fixture)
         var indexes = await meili.GetAllIndexesAsync();
 
         Assert.Superset(
-            new HashSet<string> { "library", "chunks", "taxonomy", "attachment-chunks" },
+            new HashSet<string> { "documents", "entities", "chunks", "taxonomy", "attachment-chunks" },
             indexes.Results.Select(i => i.Uid).ToHashSet());
     }
 }

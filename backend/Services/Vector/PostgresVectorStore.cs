@@ -72,7 +72,7 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
 
         // Send metadata embeddings to Meilisearch
         if (metadataEmbedding != null)
-            await librarySearchIndexService.UpdateVectorAsync(resourceId, metadataEmbedding);
+            await librarySearchIndexService.UpdateResourceVectorAsync(resourceId, metadataEmbedding);
     }
 
     /// <inheritdoc />
@@ -136,7 +136,7 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
 
         // Store metadata embedding
         if (metadataEmbedding != null)
-            await librarySearchIndexService.UpdateVectorAsync(entityId, metadataEmbedding);
+            await librarySearchIndexService.UpdateEntityVectorAsync(entityId, metadataEmbedding);
     }
 
     /// <inheritdoc />
@@ -192,7 +192,7 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
             Vectors = new() { ["default"] = embeddingArray }
         }]);
 
-        await librarySearchIndexService.UpdateVectorAsync(resourceId, embeddingArray);
+        await librarySearchIndexService.UpdateResourceVectorAsync(resourceId, embeddingArray);
 
         return true;
     }

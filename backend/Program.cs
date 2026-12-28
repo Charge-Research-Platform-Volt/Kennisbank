@@ -194,6 +194,7 @@ namespace KnowledgeBank
                 var config = sp.GetRequiredService<EnvironmentConfig>();
                 return new MeilisearchClient(config.GetVariableValue(EnvironmentVariable.MEILISEARCH_URL), config.GetVariableValue(EnvironmentVariable.MEILISEARCH_API_KEY));
             });
+            builder.Services.AddSingleton<FederatedSearchClient>();
             builder.Services.AddSingleton<LibrarySearchIndexService>();
             builder.Services.AddScoped<ChunkSearchIndexService>();
             builder.Services.AddScoped<TaxonomySearchIndexService>();

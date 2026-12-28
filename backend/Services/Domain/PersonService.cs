@@ -312,7 +312,7 @@ public class PersonService(DatabaseContext db, LibrarySearchIndexService library
         db.Persons.Remove(removePerson);
         await db.SaveChangesAsync();
         await transaction.CommitAsync();
-        await librarySearchIndexService.DeleteAsync(removeId);
+        await librarySearchIndexService.DeleteEntityAsync(removeId);
         await vectorStore.DeletePointsByEntityIdAsync(removeId);
     }
 
