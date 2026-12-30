@@ -521,7 +521,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         logger.Information("LLM finding resources similar to: {ResourceId}", resourceId);
         await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("find_similar_resources", "Finding similar resources...");
 
-        List<(Guid ResourceId, float Score)> results = await chunkSearchIndexService.RecommendSimilarAsync(resourceId, limit, 0.65f);
+        List<(Guid ResourceId, float Score)> results = await chunkSearchIndexService.RecommendSimilarAsync(resourceId, limit, SearchTuning.SimilarResourceThreshold);
         logger.Debug("find_similar_resources matched {Count} resources: {Scores}", results.Count, string.Join(", ", results.Select(r => $"{r.ResourceId}={r.Score:F2}")));
         if (results.Count == 0) return "No similar resources found.";
 

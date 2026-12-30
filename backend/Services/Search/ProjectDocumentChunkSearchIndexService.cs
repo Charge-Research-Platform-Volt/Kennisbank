@@ -18,10 +18,7 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client, Fe
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(["chunkText"]),
             index.UpdateFilterableAttributesAsync(["documentId", "projectId", "isReference"]),
-            index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
-            {
-                ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
-            })
+            index.UpdateEmbeddersAsync(SearchTuning.PassageEmbedders)
         );
     }
 
@@ -50,7 +47,7 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client, Fe
         if (documentIds.Count == 0) return [];
 
         double[] vector = Array.ConvertAll(queryEmbedding, v => (double)v);
-        double semanticRatio = SearchTuning.GetSemanticRatio(query);
+        double semanticRatio = SearchTuning.GetPassageSemanticRatio(query);
         string filter = LibrarySearchIndexService.BuildInClause("documentId", [.. documentIds.Select(id => id.ToString())]);
 
         // Each document once, with its best passage. A reference list is about everything it lists, so it only counts when its words match

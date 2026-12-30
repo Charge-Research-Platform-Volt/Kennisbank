@@ -23,10 +23,7 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(["chunkText"]),
             index.UpdateFilterableAttributesAsync(["parentId", "parentType", "chunkType", "isReference"]),
-            index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
-            {
-                ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
-            })
+            index.UpdateEmbeddersAsync(SearchTuning.PassageEmbedders)
         );
     }
 
@@ -125,8 +122,8 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
     public async Task<List<ChunkSearchResult>> SearchAsync(string query, float[] queryEmbedding, int limit, Guid[]? onlyIds = null, string? typeFilter = null, Guid[]? excludeIds = null, int chunksPerParent = 3, bool crop = true)
     {
         double[] vector = Array.ConvertAll(queryEmbedding, v => (double)v);
-        double semanticRatio = SearchTuning.GetSemanticRatio(query);
         string? type = typeFilter is "resource" or "person" or "organisation" ? typeFilter : null;
+        double semanticRatio = type is null or "resource" ? SearchTuning.GetPassageSemanticRatio(query) : SearchTuning.GetSemanticRatio(query);
 
         List<FederatedQuery> queries = [];
 

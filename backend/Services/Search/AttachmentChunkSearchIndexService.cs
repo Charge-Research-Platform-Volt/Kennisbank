@@ -17,10 +17,7 @@ public class AttachmentChunkSearchIndexService(MeilisearchClient client)
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(["chunkText"]),
             index.UpdateFilterableAttributesAsync(["attachmentId", "chatId"]),
-            index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
-            {
-                ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
-            })
+            index.UpdateEmbeddersAsync(SearchTuning.PassageEmbedders)
         );
     }
 
@@ -44,7 +41,7 @@ public class AttachmentChunkSearchIndexService(MeilisearchClient client)
         SearchQuery searchQuery = new()
         {
             Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
-            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
+            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetPassageSemanticRatio(query) },
             Filter = $"attachmentId = \"{attachmentId}\"",
             ShowRankingScore = true,
             Limit = limit

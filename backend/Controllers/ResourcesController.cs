@@ -139,7 +139,7 @@ public class ResourcesController(ResourceService resourceService, ChunkSearchInd
     [SwaggerResponse(200, "Similar resources")]
     public async Task<IActionResult> Similar(Guid id, [FromQuery] int limit = 5)
     {
-        var results = await chunkSearchIndexService.RecommendSimilarAsync(id, limit, 0.65f);
+        var results = await chunkSearchIndexService.RecommendSimilarAsync(id, limit, SearchTuning.SimilarResourceThreshold);
         var resourceIds = results.Select(r => r.ResourceId).ToArray();
         var resources = await resourceService.GetByIdsAsync(resourceIds);
         return Ok(resources.Select(r => new { r.Id, r.Title, r.FileType }));
