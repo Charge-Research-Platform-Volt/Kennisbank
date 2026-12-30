@@ -150,7 +150,7 @@ public class ProjectDocumentService(DatabaseContext db, IStorageService storageS
     }
 
     public async Task<ProjectDocumentVersion?> GetVersionAsync(Guid versionId)
-        => await db.ProjectDocumentVersions.AsNoTracking().FirstOrDefaultAsync(v => v.Id == versionId);
+        => await db.ProjectDocumentVersions.AsNoTracking().Include(v => v.Document).FirstOrDefaultAsync(v => v.Id == versionId);
 
     public async Task<bool> IsLatestVersionAsync(Guid documentId, Guid versionId)
         => await db.ProjectDocumentVersions

@@ -62,6 +62,13 @@ public class ProjectDocumentVersion
     [Column("extracted-text")]
     public string? ExtractedText { get; set; }
 
+    /// <summary>
+    /// Where each page starts in ExtractedText: page n starts at PageStarts[n - 1].
+    /// Null when the source has no pages (docx, plain text)
+    /// </summary>
+    [Column("page-starts")]
+    public int[]? PageStarts { get; set; }
+
     // External connection (Google Drive)
     [Column("external-id")]
     public string? ExternalId { get; set; }

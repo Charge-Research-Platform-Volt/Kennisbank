@@ -47,10 +47,11 @@ public interface IVectorStore
     Task<ResourceText?> GetResourceTextAsync(Guid resourceId);
 
     /// <summary>
-    /// Replaces a document's chunks with those of the given version, but only while that version is still the
-    /// document's latest. Returns false (and changes nothing) when a newer version exists or the document is gone.
+    /// Replaces a document's chunks with those of the given version, and that version's stored text and page starts with
+    /// the ones the chunk positions point into, but only while that version is still the document's latest. Returns false
+    /// (and changes nothing) when a newer version exists or the document is gone.
     /// </summary>
-    Task<bool> ReplaceProjectDocumentPointsAsync(Guid documentId, Guid versionId, List<(string Text, int Part)> chunks);
+    Task<bool> ReplaceProjectDocumentPointsAsync(Guid documentId, Guid versionId, List<ResourceChunkInput> chunks, string? text, int[]? pageStarts);
 
     /// <summary>
     /// Delete all chunks for a project document

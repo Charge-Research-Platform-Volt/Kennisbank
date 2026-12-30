@@ -441,7 +441,40 @@ namespace KnowledgeBank.Data.Migrations
                     b.ToView(null, (string)null);
                 });
 
-            modelBuilder.Entity("KnowledgeBank.Models.MessageAttachments", b =>
+            modelBuilder.Entity("KnowledgeBank.Models.Message", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("ChatId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("chat-id");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("content");
+
+                    b.Property<DateTime>("CreatedOn")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created-on");
+
+                    b.Property<string>("MessageRole")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("message-role");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChatId");
+
+                    b.ToTable("messages");
+                });
+
+            modelBuilder.Entity("KnowledgeBank.Models.MessageAttachment", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
@@ -497,39 +530,6 @@ namespace KnowledgeBank.Data.Migrations
                     b.HasIndex("MessageId");
 
                     b.ToTable("message-attachments");
-                });
-
-            modelBuilder.Entity("KnowledgeBank.Models.Messages", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid")
-                        .HasColumnName("id");
-
-                    b.Property<Guid>("ChatId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("chat-id");
-
-                    b.Property<string>("Content")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("content");
-
-                    b.Property<DateTime>("CreatedOn")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("created-on");
-
-                    b.Property<string>("MessageRole")
-                        .IsRequired()
-                        .HasMaxLength(50)
-                        .HasColumnType("character varying(50)")
-                        .HasColumnName("message-role");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("ChatId");
-
-                    b.ToTable("messages");
                 });
 
             modelBuilder.Entity("KnowledgeBank.Models.OrganisationRelationship", b =>
@@ -748,6 +748,14 @@ namespace KnowledgeBank.Data.Migrations
                         .HasColumnType("vector(1024)")
                         .HasColumnName("embedding");
 
+                    b.Property<int?>("EndChar")
+                        .HasColumnType("integer")
+                        .HasColumnName("end-char");
+
+                    b.Property<int?>("StartChar")
+                        .HasColumnType("integer")
+                        .HasColumnName("start-char");
+
                     b.Property<Guid>("VersionId")
                         .HasColumnType("uuid")
                         .HasColumnName("version-id");
@@ -874,6 +882,10 @@ namespace KnowledgeBank.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("original-file-name");
+
+                    b.PrimitiveCollection<int[]>("PageStarts")
+                        .HasColumnType("integer[]")
+                        .HasColumnName("page-starts");
 
                     b.Property<int>("PreviewFailures")
                         .HasColumnType("integer")
@@ -1682,25 +1694,7 @@ namespace KnowledgeBank.Data.Migrations
                     b.Navigation("Entity");
                 });
 
-            modelBuilder.Entity("KnowledgeBank.Models.MessageAttachments", b =>
-                {
-                    b.HasOne("KnowledgeBank.Models.Chats", "Chat")
-                        .WithMany()
-                        .HasForeignKey("ChatId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
-                    b.HasOne("KnowledgeBank.Models.Messages", "Message")
-                        .WithMany()
-                        .HasForeignKey("MessageId")
-                        .OnDelete(DeleteBehavior.Cascade);
-
-                    b.Navigation("Chat");
-
-                    b.Navigation("Message");
-                });
-
-            modelBuilder.Entity("KnowledgeBank.Models.Messages", b =>
+            modelBuilder.Entity("KnowledgeBank.Models.Message", b =>
                 {
                     b.HasOne("KnowledgeBank.Models.Chats", "Chat")
                         .WithMany("Messages")
@@ -1709,6 +1703,24 @@ namespace KnowledgeBank.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Chat");
+                });
+
+            modelBuilder.Entity("KnowledgeBank.Models.MessageAttachment", b =>
+                {
+                    b.HasOne("KnowledgeBank.Models.Chats", "Chat")
+                        .WithMany()
+                        .HasForeignKey("ChatId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("KnowledgeBank.Models.Message", "Message")
+                        .WithMany()
+                        .HasForeignKey("MessageId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.Navigation("Chat");
+
+                    b.Navigation("Message");
                 });
 
             modelBuilder.Entity("KnowledgeBank.Models.OrganisationRelationship", b =>

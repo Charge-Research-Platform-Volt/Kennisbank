@@ -346,16 +346,7 @@ public class AdminController(
 
             // Rebuilt from scratch rather than added to, so chunks whose delete never reached Meilisearch go too
             await scope.ServiceProvider.GetRequiredService<ProjectDocumentChunkSearchIndexService>().ReplaceAllAsync(
-                projectDocumentChunks.Select(c => new ProjectDocumentChunkDocument
-                {
-                    Id = c.Id.ToString(),
-                    DocumentId = c.DocumentId.ToString(),
-                    ProjectId = c.Document!.ProjectId.ToString(),
-                    VersionId = c.VersionId.ToString(),
-                    ChunkPart = c.ChunkPart,
-                    ChunkText = c.ChunkText,
-                    Vectors = new() { ["default"] = c.Embedding!.ToArray() }
-                }));
+                projectDocumentChunks.Select(c => ProjectDocumentChunkDocument.From(c, c.Document!.ProjectId)));
 
             var taxonomySearchIndexService = scope.ServiceProvider.GetRequiredService<TaxonomySearchIndexService>();
             var tagService = scope.ServiceProvider.GetRequiredService<TagService>();

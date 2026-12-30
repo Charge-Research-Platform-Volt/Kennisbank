@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Meilisearch;
 using Meilisearch.QueryParameters;
+using KnowledgeBank.Models.ProjectDocuments;
 
 namespace KnowledgeBank.Services.Search;
 
@@ -15,7 +16,7 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client)
 
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(["chunkText"]),
-            index.UpdateFilterableAttributesAsync(["documentId", "projectId"]),
+            index.UpdateFilterableAttributesAsync(["documentId", "projectId", "isReference"]),
             index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
             {
                 ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
@@ -88,9 +89,27 @@ public class ProjectDocumentChunkDocument
     public required int ChunkPart { get; set; }
     public required string ChunkText { get; set; }
 
+    /// <summary>A list of references or notes, so a search can leave it out</summary>
+    public bool IsReference => ReferencePassages.IsReferenceList(ChunkText);
+    public int? StartChar { get; set; }
+    public int? EndChar { get; set; }
+
     [JsonPropertyName("_vectors")]
     public Dictionary<string, float[]> Vectors { get; set; } = [];
 
     [JsonPropertyName("_rankingScore")]
     public double? RankingScore { get; set; }
+
+    public static ProjectDocumentChunkDocument From(ProjectDocumentChunk chunk, Guid projectId) => new()
+    {
+        Id = chunk.Id.ToString(),
+        DocumentId = chunk.DocumentId.ToString(),
+        ProjectId = projectId.ToString(),
+        VersionId = chunk.VersionId.ToString(),
+        ChunkPart = chunk.ChunkPart,
+        ChunkText = chunk.ChunkText,
+        StartChar = chunk.StartChar,
+        EndChar = chunk.EndChar,
+        Vectors = new() { ["default"] = chunk.Embedding!.ToArray() }
+    };
 }

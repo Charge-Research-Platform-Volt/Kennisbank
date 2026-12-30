@@ -2,7 +2,6 @@ using KnowledgeBank.Models;
 using KnowledgeBank.Services.Domain;
 using KnowledgeBank.Services.Vector;
 using KnowledgeBank.Utils;
-using Microsoft.SemanticKernel.Text;
 using Serilog;
 using System.Text;
 using Microsoft.AspNetCore.SignalR;
@@ -12,8 +11,6 @@ using KnowledgeBank.Models.ProjectDocuments;
 using System.Text.RegularExpressions;
 
 namespace KnowledgeBank.Services.AI;
-
-#pragma warning disable SKEXP0050, SKEXP0001
 
 public class IngestionService(
     IVectorStore vectorStore, 
@@ -32,7 +29,6 @@ public class IngestionService(
     private readonly Serilog.ILogger logger = Log.ForContext<IngestionService>();
     private readonly string bucketName = environmentConfig.GetVariableValue(EnvironmentVariable.S3_BUCKET_NAME);
 
-    public const int MaxChunkTokens = 512;
     private const int MaxContextLineChars = 200;
     private static readonly Regex MarkdownHeading = new(@"^#{1,6}[ \t]+(.+?)[ \t#]*$", RegexOptions.Multiline | RegexOptions.Compiled);
 
@@ -272,25 +268,6 @@ public class IngestionService(
 
         return await vectorStore.UpdateMetadataPointAsync(id, richMetadata);
     }
-    
-    public static List<string> SplitTextIntoChunks(string text, bool markdownSplit = false, int chunkSize = MaxChunkTokens, int overlapSize = 128)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return [];
-        if (overlapSize >= chunkSize) { chunkSize = MaxChunkTokens; overlapSize = 128; }
-
-        try
-        {
-            return markdownSplit
-                ? TextChunker.SplitMarkdownParagraphs([text], maxTokensPerParagraph: chunkSize, overlapTokens: overlapSize)
-                : TextChunker.SplitPlainTextParagraphs([text], maxTokensPerParagraph: chunkSize, overlapTokens: overlapSize);
-        }
-        catch
-        {
-            return markdownSplit
-                ? TextChunker.SplitMarkDownLines(text, maxTokensPerLine: chunkSize)
-                : TextChunker.SplitPlainTextLines(text, maxTokensPerLine: chunkSize);
-        }
-    }
 
     private async Task<(string Metadata, Resource? Resource)> BuildRichMetadataChunkAsync(Guid id)
     {
@@ -458,7 +435,7 @@ public class IngestionService(
         // while this one waited; ReplaceProjectDocumentPointsAsync checks again atomically for the race during processing.
         if (!await projectDocumentService.IsLatestVersionAsync(version.DocumentId, version.Id))
         {
-            await projectDocumentService.UpdateVersionAsync(version.Id, v=> ApplyEmbeddingStatus(v, EmbeddingStatus.Completed));
+            await projectDocumentService.UpdateVersionAsync(version.Id, v => ApplyEmbeddingStatus(v, EmbeddingStatus.Completed));
             return;
         }
 
@@ -472,13 +449,17 @@ public class IngestionService(
             );
 
             string? text = string.IsNullOrWhiteSpace(ocrResult.Text) ? null : ocrResult.Text;
-            await projectDocumentService.UpdateVersionAsync(version.Id, v => v.ExtractedText = text);
+            
+            // The first time, the text can be read while the embedding still runs, or when it fails. Later runs swap it
+            // together with the chunks, because their positions point into it
+            if (version.ExtractedText == null)
+                await projectDocumentService.UpdateVersionAsync(version.Id, v => { v.ExtractedText = text; v.PageStarts = ocrResult.PageStarts; });
 
             if (text == null) logger.Warning("No text extracted from project document version {VersionId}", version.Id);
 
             // No text still replaces: the previous version's chunks must not answer for this one
-            List<(string Text, int Part)> chunks = [.. SplitTextIntoChunks(text ?? "", markdownSplit: true).Select((chunk, index) => (chunk, index))];
-            bool replaced = await vectorStore.ReplaceProjectDocumentPointsAsync(version.DocumentId, version.Id, chunks);
+            List<ResourceChunkInput> chunks = BuildContentChunks(version.Document!.Title, text ?? "", firstPart: 0);
+            bool replaced = await vectorStore.ReplaceProjectDocumentPointsAsync(version.DocumentId, version.Id, chunks, text, ocrResult.PageStarts);
 
             if (!replaced)
                 logger.Information("Project document version {VersionId} was superseded or deleted during processing, chunks not indexed", version.Id);

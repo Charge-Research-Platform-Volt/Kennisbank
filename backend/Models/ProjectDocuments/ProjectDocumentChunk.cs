@@ -25,6 +25,13 @@ public class ProjectDocumentChunk
     [Column("chunk-text")]
     public required string ChunkText { get; set; }
 
+    /// <summary>Where the chunk sits in the version's ExtractedText. Null for chunks from before positions were kept</summary>
+    [Column("start-char")]
+    public int? StartChar { get; set; }
+
+    [Column("end-char")]
+    public int? EndChar { get; set; }
+
     [Column("embedding")]
     public PgVector? Embedding { get; set; }
 

@@ -19,7 +19,7 @@ namespace KnowledgeBank.IntegrationTests;
 
 /// <summary>
 /// The background pipeline after an upload: preview conversion, text extraction and indexing of the latest
-/// version. Word files throughout, since they're extracted locally; PDFs would need Mistral OCR, which has no fake.
+/// version. Word files throughout, since they're extracted locally; PDFs only where the test fakes their OCR pages.
 /// </summary>
 [Collection(KennisbankCollection.Name)]
 public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
@@ -52,6 +52,11 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
         Assert.All(chunks, c => Assert.Equal(version.Id, c.VersionId));
         Assert.Contains(chunks, c => c.ChunkText.Contains(marker));
 
+        // Like library chunks: the title for context, and the chunk's place in the stored text. Word files have no pages
+        Assert.All(chunks, c => Assert.StartsWith("Document: ", c.ChunkText));
+        Assert.All(chunks, c => Assert.EndsWith(version.ExtractedText![c.StartChar!.Value..c.EndChar!.Value], c.ChunkText));
+        Assert.Null(version.PageStarts);
+
         await Api.WaitUntilAsync(async () => (await MeiliChunksAsync(documentId)).Count == chunks.Count, "chunks in Meilisearch");
         Assert.All(await MeiliChunksAsync(documentId), c => Assert.Equal(projectId.ToString(), c.ProjectId));
 
@@ -61,6 +66,86 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
         Assert.Contains(await search.SearchAsync(marker, embedding, [documentId]), hit => hit.DocumentId == documentId.ToString());
         Assert.Empty(await search.SearchAsync(marker, embedding, [Guid.NewGuid()]));
         Assert.Empty(await search.SearchAsync(marker, embedding, []));
+    }
+
+    [Fact]
+    public async Task Pdf_KeepsItsPages_AndMarksReferenceLists()
+    {
+        var (creator, _) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        string body = string.Join("\n\n", Enumerable.Range(1, 30).Select(i => $"Residents discussed proposal {i} with the municipality and agreed on the next step."));
+        string references = string.Join("\n\n", Enumerable.Range(1, 30).Select(i => $"Dahl, R. A. (19{40 + i}). Democracy and its critics, {i}(2), pp. {i}-{i + 20}."));
+        Guid documentId;
+        ProjectDocumentVersion version;
+
+        fixture.Ai.OcrPages = [$"# Results\n\n{body}", $"# References\n\n{references}"];
+        try
+        {
+            documentId = await creator.CreateProjectDocumentAsync(projectId);
+            version = await WaitForPipelineAsync(await LatestVersionIdAsync(documentId));
+        }
+        finally
+        {
+            fixture.Ai.OcrPages = null;
+        }
+
+        Assert.Equal(EmbeddingStatus.Completed, version.EmbeddingStatus);
+        Assert.StartsWith("# References", version.ExtractedText![version.PageStarts![1]..]);
+
+        List<ProjectDocumentChunk> chunks = await ChunksAsync(documentId);
+        Assert.Contains(chunks, c => c.ChunkText.Contains("Section: Results"));
+
+        await Api.WaitUntilAsync(async () => (await MeiliChunksAsync(documentId)).Count == chunks.Count, "chunks in Meilisearch");
+        List<ProjectDocumentChunkDocument> indexed = await MeiliChunksAsync(documentId);
+        Assert.Equal(chunks.Select(c => (c.StartChar, c.EndChar)), indexed.OrderBy(c => c.ChunkPart).Select(c => (c.StartChar, c.EndChar)));
+
+        List<ProjectDocumentChunkDocument> withoutReferences = await MeiliChunksAsync(documentId, " AND isReference = false");
+        Assert.Contains(withoutReferences, c => c.ChunkText.Contains("proposal 1 "));
+        Assert.DoesNotContain(withoutReferences, c => c.ChunkPart == chunks[^1].ChunkPart);
+    }
+
+    [Fact]
+    public async Task FailedReembed_KeepsTheTextItsChunksPointInto()
+    {
+        var (creator, _) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        string marker = Api.Unique("Second reading");
+        Guid documentId, versionId;
+
+        try
+        {
+            fixture.Ai.OcrPages = ["The first reading."];
+            documentId = await creator.CreateProjectDocumentAsync(projectId);
+            versionId = await LatestVersionIdAsync(documentId);
+            await WaitForPipelineAsync(versionId);
+
+            // As when a newer OCR model reads the file differently
+            fixture.Ai.OcrPages = [marker];
+            await fixture.Storage.DeleteObjectAsync(BucketName, $"{ProjectDocumentService.StorageKey(versionId)}-ocr");
+            fixture.Ai.FailEmbeddingsContaining(marker);
+            await RunPipelineAsync(versionId);
+            ProjectDocumentVersion failed = (await VersionAsync(versionId))!;
+            Assert.Equal(EmbeddingStatus.Failed, failed.EmbeddingStatus);
+            Assert.Equal("The first reading.", failed.ExtractedText!.Trim());
+
+            fixture.Ai.StopFailing(marker);
+            await RunPipelineAsync(versionId);
+        }
+        finally
+        {
+            fixture.Ai.StopFailing(marker);
+            fixture.Ai.OcrPages = null;
+        }
+
+        Assert.Equal(marker, (await VersionAsync(versionId))!.ExtractedText!.Trim());
+        ProjectDocumentChunk chunk = Assert.Single(await ChunksAsync(documentId));
+        Assert.Equal(marker.Length, chunk.EndChar);
+
+        async Task RunPipelineAsync(Guid id)
+        {
+            using IServiceScope scope = fixture.Services.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<IngestionService>().RunProjectDocumentPipelineAsync(id);
+        }
     }
 
     [Fact]
@@ -121,7 +206,7 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
 
         // The swap itself refuses a version that is no longer the latest: the check that closes the race
         bool replaced = await scope.ServiceProvider.GetRequiredService<IVectorStore>()
-            .ReplaceProjectDocumentPointsAsync(documentId, firstVersion, [(oldMarker, 0)]);
+            .ReplaceProjectDocumentPointsAsync(documentId, firstVersion, [new(oldMarker, ChunkType.ContentText, 0)], oldMarker, null);
         Assert.False(replaced);
 
         // And the whole pipeline for the old version, as when it waited in the queue behind the new one
@@ -140,7 +225,7 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
         using IServiceScope scope = fixture.Services.CreateScope();
 
         bool replaced = await scope.ServiceProvider.GetRequiredService<IVectorStore>()
-            .ReplaceProjectDocumentPointsAsync(Guid.NewGuid(), Guid.NewGuid(), [("orphan", 0)]);
+            .ReplaceProjectDocumentPointsAsync(Guid.NewGuid(), Guid.NewGuid(), [new("orphan", ChunkType.ContentText, 0)], "orphan", null);
 
         Assert.False(replaced);
     }
@@ -339,6 +424,7 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
         await Api.WaitUntilAsync(async () =>
             (await MeiliChunksAsync(staleDocumentId)).Count == 0 && (await MeiliChunksAsync(documentId)).Count == chunkCount,
             "reindex to drop the stale chunk and keep the real ones", timeoutSeconds: 60);
+        Assert.All(await MeiliChunksAsync(documentId), c => Assert.NotNull(c.EndChar));
     }
 
     [Fact]
@@ -439,13 +525,13 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
             .ToListAsync();
     }
 
-    private async Task<List<ProjectDocumentChunkDocument>> MeiliChunksAsync(Guid documentId)
+    private async Task<List<ProjectDocumentChunkDocument>> MeiliChunksAsync(Guid documentId, string filter = "")
     {
         MeilisearchClient meili = fixture.Services.GetRequiredService<MeilisearchClient>();
         var result = await meili.Index("project-doc-chunks").GetDocumentsAsync<ProjectDocumentChunkDocument>(new DocumentsQuery
         {
-            Filter = $"documentId = \"{documentId}\"",
-            Fields = ["id", "documentId", "projectId", "versionId", "chunkPart", "chunkText"]
+            Filter = $"documentId = \"{documentId}\"{filter}",
+            Fields = ["id", "documentId", "projectId", "versionId", "chunkPart", "chunkText", "startChar", "endChar"]
         });
         return [.. result.Results];
     }

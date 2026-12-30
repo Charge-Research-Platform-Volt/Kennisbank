@@ -194,7 +194,7 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
     }
 
         /// <inheritdoc />
-    public async Task<bool> ReplaceProjectDocumentPointsAsync(Guid documentId, Guid versionId, List<(string Text, int Part)> chunks)
+    public async Task<bool> ReplaceProjectDocumentPointsAsync(Guid documentId, Guid versionId, List<ResourceChunkInput> chunks, string? text, int[]? pageStarts)
     {
         // Embed outside transaction
         float[][] embeddings = await aiClientProvider.GenerateEmbeddings(chunks.Select(c => c.Text).ToList());
@@ -223,31 +223,27 @@ public class PostgresVectorStore(IDbContextFactory<DatabaseContext> dbFactory, E
 
         for (int i = 0; i < chunks.Count; i++)
         {
-            var (Text, Part) = chunks[i];
+            ResourceChunkInput chunk = chunks[i];
 
             ProjectDocumentChunk documentChunk = new()
             {
                 Id = Guid.NewGuid(),
                 DocumentId = documentId,
                 VersionId = versionId,
-                ChunkPart = Part,
-                ChunkText = Text,
+                ChunkPart = chunk.Part,
+                ChunkText = chunk.Text,
+                StartChar = chunk.StartChar,
+                EndChar = chunk.EndChar,
                 Embedding = new PgVector(embeddings[i]),
                 CreatedAt = DateTime.UtcNow
             };
 
             database.ProjectDocumentChunks.Add(documentChunk);
-            searchDocs.Add(new ProjectDocumentChunkDocument
-            {
-                Id = documentChunk.Id.ToString(),
-                DocumentId = documentId.ToString(),
-                ProjectId = document.ProjectId.ToString(),
-                VersionId = versionId.ToString(),
-                ChunkPart = Part,
-                ChunkText = Text,
-                Vectors = new() { ["default"] = embeddings[i] }
-            });
+            searchDocs.Add(ProjectDocumentChunkDocument.From(documentChunk, document.ProjectId));
         }
+
+        await database.ProjectDocumentVersions.Where(v => v.Id == versionId)
+            .ExecuteUpdateAsync(s => s.SetProperty(v => v.ExtractedText, text).SetProperty(v => v.PageStarts, pageStarts));
 
         await database.ProjectDocumentChunks.Where(c => c.DocumentId == documentId).ExecuteDeleteAsync();
         await database.SaveChangesAsync();
