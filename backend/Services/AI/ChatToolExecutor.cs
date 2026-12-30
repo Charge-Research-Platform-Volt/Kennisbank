@@ -33,6 +33,11 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
     private const int LibraryHintLimit = 3;
     private const float LibraryHintMargin = 0.05f;
 
+    // search_project_documents: the best documents with a few passages each, or more passages when it's about one document
+    private const int ProjectDocumentLimit = 8;
+    private const int PassagesPerDocument = 3;
+    private const int PassagesInOneDocument = 8;
+
     private const int FacetListLimit = 30;
 
     // find_experts: how many resources and profiles it searches, and how many of each it lists
@@ -162,26 +167,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
             return "No relevant results found";
 
         List<string>[] passages = [.. relevant.Select(i => SourcePassages.Build(i.MatchedChunks, texts?.GetValueOrDefault(i.Item.Id)))];
-        List<string>[] included = [.. relevant.Select(_ => new List<string>())];
-
-        int used = 0;
-        int rounds = passages.Max(p => p.Count);
-        bool full = false;
-
-        for (int round = 0; round < rounds && !full; round++)
-        {
-            for (int i = 0; i < relevant.Count; i++)
-            {
-                if (round >= passages[i].Count) continue;
-
-                string passage = passages[i][round];
-                int cost = EstimateTokens(passage);
-                if (used + cost > tokenBudget) { full = true; break; }
-
-                included[i].Add(passage);
-                used += cost;
-            }
-        }
+        List<string>[] included = PickWithinBudget(passages, tokenBudget);
 
         StringBuilder sb = new();
         List<LibraryItemWithChunks> notShown = [];
@@ -222,6 +208,32 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Which passages of each hit fit in the token budget, added round-robin
+    /// </summary>
+    private static List<string>[] PickWithinBudget(List<string>[] passages, int tokenBudget)
+    {
+        List<string>[] included = [.. passages.Select(_ => new List<string>())];
+        int used = 0;
+
+        for (int round = 0; round < passages.Max(p => p.Count); round++)
+        {
+            for (int i = 0; i < passages.Length; i++)
+            {
+                if (round >= passages[i].Count) continue;
+
+                string passage = passages[i][round];
+                int cost = EstimateTokens(passage);
+                if (used + cost > tokenBudget) return included;
+
+                included[i].Add(passage);
+                used += cost;
+            }
+        }
+
+        return included;
     }
 
     private async Task<string> HandleSearchAsync(LibraryService libraryService, ProjectService projectService, JsonDocument args, string userQuestion, ChatToolContext context, CancellationToken ct)
@@ -1031,19 +1043,47 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         await hubContext.Clients.Client(context.ConnectionId).ChatToolStatus("search_project_documents", $"Searching project documents: {query}");
 
         float[] queryEmbedding = await embeddingService.GenerateEmbedding(query);
-        List<ProjectDocumentChunkDocument> hits = await searchIndex.SearchAsync(query, queryEmbedding, [.. documents.Select(d => d.Id)]);
+        List<ProjectDocumentHit> hits = await searchIndex.SearchAsync(query, queryEmbedding, [.. documents.Select(d => d.Id)],
+            ProjectDocumentLimit, documents.Count == 1 ? PassagesInOneDocument : PassagesPerDocument);
         if (hits.Count == 0) return "No relevant sections found in the project documents.";
+
+        // The text of the version the passages are from: right after an upload, the search still has the previous one
+        Dictionary<Guid, ProjectDocumentVersion> versions = await documentService.GetVersionsAsync(hits.Select(h => h.VersionId));
+        List<string>[] passages = [.. hits.Select(h => {
+            ProjectDocumentVersion? version = versions.GetValueOrDefault(h.VersionId);
+            return SourcePassages.Build(h.MatchedChunks, version?.ExtractedText, version?.PageStarts);
+        })];
+        List<string>[] included = PickWithinBudget(passages, SearchResultTokenBudget);
 
         Dictionary<Guid, ProjectDocumentListItemDto> byId = documents.ToDictionary(d => d.Id);
         StringBuilder sb = new();
-        foreach (var group in hits.GroupBy(h => Guid.Parse(h.DocumentId)))
+        List<ProjectDocumentListItemDto> notShown = [];
+
+        for (int i = 0; i < hits.Count; i++)
         {
-            ProjectDocumentListItemDto document = byId[group.Key];
-            sb.AppendLine($"{document.Title} ({document.TypeName}, version {document.LatestVersion.VersionNumber})");
+            ProjectDocumentListItemDto document = byId[hits[i].DocumentId];
+            if (included[i].Count == 0)
+            {
+                notShown.Add(document);
+                continue;
+            }
+
+            int latest = document.LatestVersion.VersionNumber;
+            int searched = versions.GetValueOrDefault(hits[i].VersionId)?.VersionNumber ?? latest;
+            string versionLabel = searched == latest ? $"version {latest}" : $"version {searched}; the latest, version {latest}, isn't searchable yet";
+
+            sb.AppendLine($"{document.Title} ({document.TypeName}), {versionLabel}");
             sb.AppendLine($"Cite as: [DOC:{document.Id}]");
-            foreach (ProjectDocumentChunkDocument hit in group.OrderBy(h => h.ChunkPart))
-                sb.AppendLine($"---\n{hit.ChunkText}");
+            sb.AppendLine("Passages:");
+            sb.AppendLine(string.Join("\n---\n", included[i]));
             sb.AppendLine();
+        }
+
+        if (notShown.Count > 0)
+        {
+            sb.AppendLine("More matches, not shown to keep this result small. Search again with one's documentId to read its relevant passages:");
+            foreach (ProjectDocumentListItemDto document in notShown)
+                sb.AppendLine($"- {document.Title} ({document.TypeName}), documentId: {document.Id}");
         }
 
         return sb.ToString();
@@ -1069,8 +1109,8 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         if (string.IsNullOrWhiteSpace(latest.ExtractedText))
             return "This document's text isn't available yet (still processing, or processing failed)";
 
-        return DocumentReader.Read($"{document.Title} (version {latest.VersionNumber})", $"Cite as: [DOC:{document.Id}]", latest.ExtractedText, null,
-            null, GetOptionalInt(args, "offset"), GetOptionalInt(args, "limit"));
+        return DocumentReader.Read($"{document.Title} (version {latest.VersionNumber})", $"Cite as: [DOC:{document.Id}]", latest.ExtractedText, latest.PageStarts,
+            GetOptionalString(args, "pages"), GetOptionalInt(args, "offset"), GetOptionalInt(args, "limit"));
     }
 
     internal static string[] GetStringArray(JsonDocument args, string propertyName)

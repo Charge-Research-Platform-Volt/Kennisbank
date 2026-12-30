@@ -36,7 +36,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
         string scopeAdverb = inProject ? "this project's content" : "the library";
         
         string documentTools = inProject
-            ? "- This project also has its own documents (project plans, minutes, draft reports, evaluations, ...), separate from its library items. Use list_project_documents for questions about which documents exist or which is most recent, search_project_documents to find what they say, and read_project_document to read one (long ones in pieces). For questions about the project itself (its plans, decisions, progress), search the project documents as well as the library."
+            ? "- This project also has its own documents (project plans, minutes, draft reports, evaluations, ...), separate from its library items. Use list_project_documents for questions about which documents exist or which is most recent, search_project_documents to find what they say, and read_project_document to read one (long ones by pages or lines). Mention the page when quoting or citing a specific passage. For questions about the project itself (its plans, decisions, progress), search the project documents as well as the library."
             : "";
         string documentCitation = inProject ? "- Cite project documents inline using ONLY the exact marker: [DOC:uuid]" : "";
 

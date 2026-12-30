@@ -63,9 +63,11 @@ public class ProjectDocumentPipelineTests(KennisbankFixture fixture)
         // Search only looks inside the documents it's given
         ProjectDocumentChunkSearchIndexService search = fixture.Services.CreateScope().ServiceProvider.GetRequiredService<ProjectDocumentChunkSearchIndexService>();
         float[] embedding = FakeAiServer.VectorFor(marker);
-        Assert.Contains(await search.SearchAsync(marker, embedding, [documentId]), hit => hit.DocumentId == documentId.ToString());
-        Assert.Empty(await search.SearchAsync(marker, embedding, [Guid.NewGuid()]));
-        Assert.Empty(await search.SearchAsync(marker, embedding, []));
+        ProjectDocumentHit hit = Assert.Single(await search.SearchAsync(marker, embedding, [documentId], limit: 8, chunksPerDocument: 3));
+        Assert.Equal((documentId, version.Id), (hit.DocumentId, hit.VersionId));
+        Assert.Contains(marker, hit.MatchedChunks[0].Text);
+        Assert.Empty(await search.SearchAsync(marker, embedding, [Guid.NewGuid()], limit: 8, chunksPerDocument: 3));
+        Assert.Empty(await search.SearchAsync(marker, embedding, [], limit: 8, chunksPerDocument: 3));
     }
 
     [Fact]

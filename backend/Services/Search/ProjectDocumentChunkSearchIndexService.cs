@@ -2,10 +2,11 @@ using System.Text.Json.Serialization;
 using Meilisearch;
 using Meilisearch.QueryParameters;
 using KnowledgeBank.Models.ProjectDocuments;
+using KnowledgeBank.Models;
 
 namespace KnowledgeBank.Services.Search;
 
-public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client)
+public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client, FederatedSearchClient federatedSearchClient)
 {
     private const string IndexName = "project-doc-chunks";
 
@@ -40,25 +41,47 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client)
     }
 
     /// <summary>
-    /// Hybrid search within the given documents only. The caller passes the documents the user may view;
-    /// an empty list returns nothing rather than searching every project's documents.
+    /// Searches within the given documents only, and returns the best matching ones, each with its own best passages.
+    /// The caller passes the documents the user may view; an empty list returns nothing rather than searching every
+    /// project's documents.
     /// </summary>
-    public async Task<List<ProjectDocumentChunkDocument>> SearchAsync(string query, float[] queryEmbedding, IReadOnlyCollection<Guid> documentIds, int limit = 8)
+    public async Task<List<ProjectDocumentHit>> SearchAsync(string query, float[] queryEmbedding, IReadOnlyCollection<Guid> documentIds, int limit, int chunksPerDocument)
     {
         if (documentIds.Count == 0) return [];
 
-        SearchQuery searchQuery = new()
+        double[] vector = Array.ConvertAll(queryEmbedding, v => (double)v);
+        double semanticRatio = SearchTuning.GetSemanticRatio(query);
+        string filter = LibrarySearchIndexService.BuildInClause("documentId", [.. documentIds.Select(id => id.ToString())]);
+
+        // Each document once, with its best passage. A reference list is about everything it lists, so it only counts when its words match
+        FederatedSearchResult<ProjectDocumentChunkDocument> found = await federatedSearchClient.SearchAsync<ProjectDocumentChunkDocument>([
+            new() { IndexUid = IndexName, Q = query, Filter = filter, FederationOptions = new FederationWeight(1 - semanticRatio) },
+            new() {
+                IndexUid = IndexName,
+                Q = query,
+                Filter = $"{filter} AND isReference = false",
+                Vector = vector,
+                Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = 1 },
+                FederationOptions = new FederationWeight(semanticRatio)
+            }
+        ], 0, limit, distinct: "documentId");
+        if (found.Hits.Count == 0) return [];
+
+        // One search per document, sent together: in one shared search, a long document would leave no room for the others
+        List<List<ProjectDocumentChunkDocument>> passages = await federatedSearchClient.SearchEachAsync<ProjectDocumentChunkDocument>(found.Hits.Select(h => new SearchQuery
         {
-            Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
-            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
-            Filter = $"documentId IN [{string.Join(", ", documentIds.Select(id => $"\"{id}\""))}]",
-            ShowRankingScore = true,
-            Limit = limit
-        };
+            IndexUid = IndexName,
+            Q = query,
+            Filter = $"documentId = \"{h.DocumentId}\" AND isReference = false",
+            Vector = vector,
+            Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = semanticRatio },
+            Limit = chunksPerDocument
+        }));
 
-        var result = (SearchResult<ProjectDocumentChunkDocument>)await client.Index(IndexName).SearchAsync<ProjectDocumentChunkDocument>(query, searchQuery);
-
-        return [.. result.Hits];
+        // While a new version is being swapped in, a document can briefly have chunks of two versions: keep to the best one's
+        return [.. found.Hits.Zip(passages, (best, others) => new ProjectDocumentHit(Guid.Parse(best.DocumentId), Guid.Parse(best.VersionId),
+            [.. others.Where(c => c.VersionId == best.VersionId).Prepend(best).DistinctBy(c => c.Id).Take(chunksPerDocument)
+                .Select(c => new MatchedChunk(c.ChunkText, c.StartChar, c.EndChar))]))];
     }
 
     public async Task DeleteByProjectIdAsync(Guid projectId)
@@ -79,6 +102,9 @@ public class ProjectDocumentChunkSearchIndexService(MeilisearchClient client)
         await IndexChunksAsync(documents);
     }
 }
+
+/// <summary>A found document with its best passages, and the version they are from</summary>
+public record ProjectDocumentHit(Guid DocumentId, Guid VersionId, List<MatchedChunk> MatchedChunks);
 
 public class ProjectDocumentChunkDocument
 {

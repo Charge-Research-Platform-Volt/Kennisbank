@@ -75,6 +75,9 @@ public class ProjectDocumentService(DatabaseContext db, IStorageService storageS
             .Include(d => d.Type)
             .FirstOrDefaultAsync(d => d.Id == documentId);
 
+    public async Task<Dictionary<Guid, ProjectDocumentVersion>> GetVersionsAsync(IEnumerable<Guid> versionIds)
+        => await db.ProjectDocumentVersions.AsNoTracking().Where(v => versionIds.Contains(v.Id)).ToDictionaryAsync(v => v.Id);
+
     public Task<List<ProjectDocumentListItemDto>> ListAsync(Guid rootProjectId, Guid? folderId, string userId, bool isOwner)
         => ListWhereAsync(rootProjectId, d => d.FolderId == folderId, userId, isOwner);
 

@@ -193,7 +193,7 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction SearchProjectDocuments = new(
         "search_project_documents",
-        "Search the content of this project's own documents for relevant sections. Returns excerpts, not full documents. Optionally narrow the search to one document.",
+        "Search the content of this project's own documents. Returns the best matching documents, each with its most relevant passages, quoted verbatim with their page or lines. Narrow the search to one document to get more passages from it.",
         new
         {
             type = "object",
@@ -209,14 +209,15 @@ public static class ChatToolDefinitions
 
     public static readonly MistralFunction ReadProjectDocument = new(
         "read_project_document",
-        "Read the latest version of one of this project's documents. Short documents come back whole; long ones in pieces by lines (offset and limit) of at most ~25k tokens, starting with an outline of their headings, and each piece says where to continue. Use search_project_documents first when you only need specific information.",
+        "Read the latest version of one of this project's documents. Documents with pages (PDFs, slides) are read by pages, e.g. \"12-20\", at most 20 pages per call; others by lines with offset and limit. Each call returns at most ~25k tokens and says where to continue. The first call on a long document without pages or offset starts with an outline of its headings. Use search_project_documents first when you only need specific information.",
         new
         {
             type = "object",
             properties = new
             {
                 documentId = new { type = "string", description = "The document's UUID" },
-                offset = new { type = "integer", description = "Line to start at (1-based)" },
+                pages = new { type = "string", description = "Page or page range to read, e.g. \"12\" or \"12-20\". Only for documents with pages." },
+                offset = new { type = "integer", description = "Line to start at (1-based). Works for every document." },
                 limit = new { type = "integer", description = "Most lines to read" }
             },
             required = new[] { "documentId" },

@@ -1,8 +1,11 @@
+using System.Net;
+using System.Net.Http.Json;
 using KnowledgeBank.Data;
 using KnowledgeBank.IntegrationTests.Infrastructure;
 using KnowledgeBank.Models;
 using KnowledgeBank.Models.Chat;
 using KnowledgeBank.Services.AI;
+using KnowledgeBank.Services.Search;
 using KnowledgeBank.Tests.Helpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -139,6 +142,137 @@ public class ProjectDocumentChatToolTests(KennisbankFixture fixture)
         Assert.Equal(NotFound, await RunAsync("read_project_document", Args(("documentId", s.ForMembers.ToString())), libraryChat));
         Assert.Equal(NoDocuments, await RunAsync("list_project_documents", "{}", libraryChat));
     }
+
+    [Fact]
+    public async Task Search_ALongDocument_LeavesRoomForTheOthers()
+    {
+        var (creator, creatorId) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        string marker = Marker("wetland");
+        // Every chunk of the long document has the word, more often than the short document
+        string[] paragraphs = [.. Enumerable.Range(1, 300).Select(i => $"Part {i} of the plan: the {marker} is restored by planting reeds along the {marker} in week {i}.")];
+        Guid longDocument = await creator.CreateProjectDocumentAsync(projectId, fileName: "plan.docx", content: TestDocuments.Docx(paragraphs));
+        Guid shortDocument = await creator.CreateProjectDocumentAsync(projectId, fileName: "minutes.docx",
+            content: TestDocuments.Docx("Minutes of the meeting.", $"We decided to postpone the {marker} until spring."));
+        await WaitUntilEmbeddedAsync(longDocument);
+        await WaitUntilEmbeddedAsync(shortDocument);
+        ChatToolContext context = Context(creatorId, projectId);
+
+        string found = await SearchUntilAsync(Args(("query", marker)), context, r => r.Contains(longDocument.ToString()) && r.Contains("until spring"));
+        Assert.Equal(2, Count(found, "Cite as: "));
+
+        // At most three passages of the long document, and more when the search is only about that one
+        string narrowed = await RunAsync("search_project_documents", Args(("query", marker), ("documentId", longDocument.ToString())), context);
+        Assert.DoesNotContain(shortDocument.ToString(), narrowed);
+        Assert.True(Count(narrowed, "Part ") > Count(found, "Part "), "one document should get more passages than in a search over all of them");
+    }
+
+    [Fact]
+    public async Task SearchAndRead_GiveThePages_AndReferenceListsOnlyCountWhenTheirWordsMatch()
+    {
+        var (creator, creatorId) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        string marker = Marker("lottery"), author = Marker("Author");
+        string filler = string.Join("\n\n", Enumerable.Range(1, 40).Select(i => $"Residents discussed proposal {i} with the municipality and agreed on the next step."));
+        string references = string.Join("\n\n", Enumerable.Range(1, 60).Select(i => $"{author}, R. A. (19{30 + i}). Democracy and its critics, {i}(2), pp. {i}-{i + 20}."));
+
+        Guid report, bibliography;
+        try
+        {
+            fixture.Ai.OcrPages = [$"# Introduction\n\n{filler}", $"# Selection\n\n{filler}\n\nParticipants were drawn by {marker}.\n\n{filler}"];
+            report = await creator.CreateProjectDocumentAsync(projectId);
+            await WaitUntilEmbeddedAsync(report);
+            fixture.Ai.OcrPages = [references];
+            bibliography = await creator.CreateProjectDocumentAsync(projectId);
+            await WaitUntilEmbeddedAsync(bibliography);
+        }
+        finally
+        {
+            fixture.Ai.OcrPages = null;
+        }
+        ChatToolContext context = Context(creatorId, projectId);
+
+        // Its words match, so the reference list is found
+        string byAuthor = await SearchUntilAsync(Args(("query", author)), context, r => r.Contains(bibliography.ToString()));
+        Assert.Contains($"{author}, R. A.", byAuthor);
+
+        // They don't here, and by meaning alone it never counts. The passage is a piece of the text itself, with its page
+        string byTopic = await SearchUntilAsync(Args(("query", marker)), context, r => r.Contains(marker));
+        Assert.DoesNotContain(bibliography.ToString(), byTopic);
+        Assert.Contains("p. 2", byTopic);
+        Assert.DoesNotContain("Document: ", byTopic);
+
+        string secondPage = await RunAsync("read_project_document", Args(("documentId", report.ToString()), ("pages", "2")), context);
+        Assert.Contains("[p. 2]", secondPage);
+        Assert.Contains(marker, secondPage);
+        Assert.DoesNotContain("# Introduction", secondPage);
+    }
+
+    [Fact]
+    public async Task Search_WhileTheNewVersionIsntSearchableYet_ShowsThePreviousOne_AndSaysSo()
+    {
+        var (creator, creatorId) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        string marker = Marker("budget"), broken = Marker("unembeddable");
+        Guid documentId = await creator.CreateProjectDocumentAsync(projectId, fileName: "plan.docx", content: TestDocuments.Docx($"The {marker} is approved."));
+        await WaitUntilEmbeddedAsync(documentId);
+        ChatToolContext context = Context(creatorId, projectId);
+        await SearchUntilAsync(Args(("query", marker)), context, r => r.Contains(marker));
+
+        fixture.Ai.FailEmbeddingsContaining(broken);
+        try
+        {
+            string upload = await creator.UploadProjectDocumentFileAsync("plan.docx", TestDocuments.Docx($"A much longer opening, so the old positions no longer fit. {broken}"));
+            await Api.EnsureAsync(await creator.PostAsJsonAsync($"/project-documents/{documentId}/versions", new { objectName = upload, fileName = "plan.docx" }), HttpStatusCode.OK);
+
+            string found = await RunAsync("search_project_documents", Args(("query", marker)), context);
+            Assert.Contains("version 1; the latest, version 2, isn't searchable yet", found);
+            Assert.Contains($"The {marker} is approved.", found);
+        }
+        finally
+        {
+            fixture.Ai.StopFailing(broken);
+        }
+    }
+
+    [Fact]
+    public async Task Search_ChunksFromBeforePositionsWereStored_AreShownAsTheyAre()
+    {
+        var (creator, creatorId) = await fixture.LoginAsNewUserAsync();
+        Guid projectId = await creator.CreateProjectAsync();
+        Guid documentId = await creator.CreateProjectDocumentAsync(projectId, fileName: "plan.docx", content: TestDocuments.Docx("The stored text."));
+        await WaitUntilEmbeddedAsync(documentId);
+        string marker = Marker("legacy");
+
+        using (IServiceScope scope = fixture.Services.CreateScope())
+        {
+            Guid versionId = await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ProjectDocumentVersions
+                .Where(v => v.DocumentId == documentId).Select(v => v.Id).FirstAsync();
+            await scope.ServiceProvider.GetRequiredService<ProjectDocumentChunkSearchIndexService>().IndexChunksAsync([new()
+            {
+                Id = Guid.NewGuid().ToString(),
+                DocumentId = documentId.ToString(),
+                ProjectId = projectId.ToString(),
+                VersionId = versionId.ToString(),
+                ChunkPart = 5,
+                ChunkText = $"An old chunk about {marker}",
+                Vectors = new() { ["default"] = FakeAiServer.VectorFor(marker) }
+            }]);
+        }
+
+        string found = await SearchUntilAsync(Args(("query", marker)), Context(creatorId, projectId), r => r.Contains(marker));
+        Assert.Contains($"An old chunk about {marker}", found);
+    }
+
+    /// <summary>Meilisearch indexes asynchronously, so repeat the search until its result is what's expected</summary>
+    private async Task<string> SearchUntilAsync(string arguments, ChatToolContext context, Func<string, bool> done)
+    {
+        string result = "";
+        await Api.WaitUntilAsync(async () => done(result = await RunAsync("search_project_documents", arguments, context)), "the document to become searchable");
+        return result;
+    }
+
+    private static int Count(string text, string value) => text.Split(value).Length - 1;
 
     private static ChatToolContext Context(Guid userId, Guid? projectId, bool isAppOwner = false)
         => new(Guid.NewGuid(), userId.ToString(), isAppOwner, projectId, "test-connection");
