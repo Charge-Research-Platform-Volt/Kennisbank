@@ -43,7 +43,7 @@ services:
 
   # Meilisearch
   meilisearch:
-    image: getmeili/meilisearch:v1.50.0
+    image: getmeili/meilisearch:v1.60.2
     container_name: knowledgebank-meilisearch-local
     ports:
       - "7700:7700"
@@ -51,6 +51,7 @@ services:
       - MEILI_MASTER_KEY=masterKeyForLocalDevOnly
       - MEILI_ENV=development
       - MEILI_NO_ANALYTICS=true
+      - MEILI_UPGRADE_DB=true
     volumes:
       - meilisearch_data_local:/meili_data
     healthcheck:

@@ -30,7 +30,7 @@ public sealed class KennisbankFixture : IAsyncLifetime
         .WithTmpfsMount("/var/lib/postgresql/data")
         .Build();
 
-    private readonly IContainer meilisearch = new ContainerBuilder("getmeili/meilisearch:v1.50.0")
+    private readonly IContainer meilisearch = new ContainerBuilder("getmeili/meilisearch:v1.60.2")
         .WithPortBinding(7700, assignRandomHostPort: true)
         .WithEnvironment("MEILI_MASTER_KEY", MeiliKey)
         .WithEnvironment("MEILI_NO_ANALYTICS", "true")
