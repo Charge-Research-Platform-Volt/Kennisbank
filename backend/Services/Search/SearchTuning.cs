@@ -8,9 +8,9 @@ namespace KnowledgeBank.Services.Search;
 public static class SearchTuning
 {
     /// <summary>
-    /// For every index with passages of text. Their scores by meaning nearly all lie between 0.69 and 0.84, whether a
-    /// passage is relevant or not. The distribution makes Meilisearch spread those from 0 to 1, like scores by keyword,
-    /// so the two can be compared. 0.78 is a partly relevant passage, and becomes 0.5
+    /// For every index with passages of text, and for persons and organisations. Their scores by meaning nearly all lie
+    /// between 0.69 and 0.84, whether something is relevant or not. The distribution makes Meilisearch spread those from
+    /// 0 to 1, like scores by keyword, so the two can be compared. 0.78 is a partly relevant passage, and becomes 0.5
     /// </summary>
     public static Dictionary<string, Embedder> PassageEmbedders => new()
     {
@@ -34,6 +34,13 @@ public static class SearchTuning
     /// </summary>
     public const double LibraryWordsThreshold = 0.5;
     public const double LibraryMeaningThreshold = 0.66;
+
+    /// <summary>
+    /// When someone's occupation or description is close enough in meaning, in any language: "filosoof" finds the
+    /// philosophers. Lower for a list, where weak matches come last, than for calling someone an expert
+    /// </summary>
+    public const double ProfileThreshold = 0.35;
+    public const double ExpertProfileThreshold = 0.5;
 
     /// <summary>How much alike two resources have to be to be offered as similar. Every resource in the test library kept at least one</summary>
     public const float SimilarResourceThreshold = 0.5f;

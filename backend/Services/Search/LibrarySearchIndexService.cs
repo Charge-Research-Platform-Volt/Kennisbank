@@ -19,23 +19,22 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
 
     private static readonly string[] EntityTypes = ["person", "organisation"];
 
-    // Without a full match, a name keeps its rarest words, so "Chris P. Bacon" finds the other Bacons, not every Chris
-    private const string NameMatching = "frequency";
-
     public async Task EnsureIndexConfiguredAsync()
     {
         await Task.WhenAll(
             // The order matters: a match in title counts more than one in the description, and headings count least
             ConfigureAsync(DocumentsIndex,
                 searchable: ["title", "description", "headings"],
-                filterable: ["type", "typeId", "journalId", "tagIds", "regionIds", "publicationDateTimestamp"]),
+                filterable: ["type", "typeId", "journalId", "tagIds", "regionIds", "publicationDateTimestamp"],
+                embedders: new() { ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }}),
             ConfigureAsync(EntitiesIndex,
                 searchable: ["name", "aliases", "description", "occupation", "website", "emailAddress"],
-                filterable: ["type", "id", "hasProfile", "parentId"])
+                filterable: ["type", "id", "hasProfile", "parentId"],
+                embedders: SearchTuning.PassageEmbedders)
         );
     }
 
-    private async Task ConfigureAsync(string indexName, string[] searchable, string[] filterable)
+    private async Task ConfigureAsync(string indexName, string[] searchable, string[] filterable, Dictionary<string, Embedder> embedders)
     {
         await client.CreateIndexAsync(indexName, "id");
         Meilisearch.Index index = client.Index(indexName);
@@ -43,10 +42,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
         await Task.WhenAll(
             index.UpdateSearchableAttributesAsync(searchable),
             index.UpdateFilterableAttributesAsync(filterable),
-            index.UpdateEmbeddersAsync(new Dictionary<string, Embedder>
-            {
-                ["default"] = new Embedder { Source = EmbedderSource.UserProvided, Dimensions = 1024 }
-            })
+            index.UpdateEmbeddersAsync(embedders)
         );
     }
 
@@ -218,30 +214,14 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
     {
         List<(string Index, string? Filter)> targets = GetTargets(filterOptions);
 
-        // Only persons and/or organisations: those are also searched by meaning
-        if (targets is [(EntitiesIndex, var entityFilter)])
-        {
-            var entities = (SearchResult<LibraryHit>)await client.Index(EntitiesIndex).SearchAsync<LibraryHit>(query, new SearchQuery
-            {
-                Filter = entityFilter,
-                Vector = queryEmbedding == null ? null : Array.ConvertAll(queryEmbedding, v => (double)v),
-                Hybrid = queryEmbedding == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
-                MatchingStrategy = NameMatching,
-                ShowRankingScore = true,
-                Offset = (page - 1) * pageSize,
-                Limit = pageSize
-            });
-
-            return (entities.Hits, entities.EstimatedTotalHits);
-        }
-
         FederatedSearchResult<LibraryHit> found = await federatedSearchClient.SearchPageAsync<LibraryHit>(BuildParts(query, targets, queryEmbedding), page, pageSize);
         return (found.Hits, found.TotalHits);
     }
 
     /// <summary>
-    /// The searches that Meilisearch merges into one ranked list: documents by keyword and by meaning, each only when it
-    /// matches well enough, and persons and organisations by keyword. By meaning, any name looks a bit like any query
+    /// The searches that Meilisearch merges into one ranked list: each index by keyword and by meaning, and only what
+    /// matches well enough. A name says nothing about what someone does, so persons and organisations are only searched
+    /// by meaning when they have an occupation or description
     /// </summary>
     private static List<FederatedQuery> BuildParts(string query, List<(string Index, string? Filter)> targets, float[]? queryEmbedding)
     {
@@ -257,28 +237,31 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
                 IndexUid = index,
                 Q = query,
                 Filter = filter,
-                MatchingStrategy = documents ? null : NameMatching,
+                // Without a full match, a name keeps its rarest words, so "Chris P. Bacon" finds the other Bacons, not every Chris
+                MatchingStrategy = documents ? null : "frequency",
                 RankingScoreThreshold = documents ? SearchTuning.LibraryWordsThreshold : null,
                 FederationOptions = new FederationWeight(1 - semanticRatio)
             });
 
-            if (documents && queryEmbedding != null)
+            if (queryEmbedding == null) continue;
+
+            parts.Add(new()
             {
-                parts.Add(new()
-                {
-                    IndexUid = index,
-                    Q = query,
-                    Filter = filter,
-                    Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
-                    Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = 1 },
-                    RankingScoreThreshold = SearchTuning.LibraryMeaningThreshold,
-                    FederationOptions = new FederationWeight(semanticRatio)
-                });
-            }
+                IndexUid = index,
+                Q = query,
+                Filter = documents ? filter : WithProfile(filter),
+                Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
+                Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = 1 },
+                RankingScoreThreshold = documents ? SearchTuning.LibraryMeaningThreshold : SearchTuning.ProfileThreshold,
+                FederationOptions = new FederationWeight(semanticRatio)
+            });
         }
 
         return parts;
     }
+
+    /// <summary>Only persons and organisations with an occupation or description</summary>
+    internal static string WithProfile(string? filter) => filter == null ? "hasProfile = true" : $"{filter} AND hasProfile = true";
 
     /// <summary>
     /// Persons whose occupation or description fits the query. Most persons are only a name, which says nothing about
@@ -286,7 +269,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
     /// </summary>
     public async Task<List<(Guid Id, float Score)>> SearchPersonProfilesAsync(string query, float[] queryEmbedding, int limit, Guid[]? onlyIds = null)
     {
-        string filter = "type = \"person\" AND hasProfile = true";
+        string filter = WithProfile("type = \"person\"");
         if (onlyIds?.Length > 0) filter += $" AND {BuildInClause("id", [.. onlyIds.Select(id => id.ToString())])}";
 
         var result = (SearchResult<LibraryHit>)await client.Index(EntitiesIndex).SearchAsync<LibraryHit>(query, new SearchQuery
@@ -295,6 +278,7 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
             Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
             Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
             AttributesToSearchOn = ["description", "occupation"],
+            RankingScoreThreshold = (decimal)SearchTuning.ExpertProfileThreshold,
             ShowRankingScore = true,
             Limit = limit
         });

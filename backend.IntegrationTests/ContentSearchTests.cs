@@ -117,24 +117,41 @@ public class ContentSearchTests(KennisbankFixture fixture)
     }
 
     [Fact]
-    public async Task OnTheLibraryPage_PersonsOnlyMixWithDocumentsWhenTheirWordsMatch()
+    public async Task AWeakProfileMatch_DoesNotMakeSomeoneAnExpert()
+    {
+        HttpClient admin = await fixture.LoginAsAdminAsync();
+        Guid person = await Api.ReadGuidAsync(await admin.PutAsJsonAsync("/persons", new { name = Keyword("Piet"), occupation = "Alderman" }));
+        LibrarySearchIndexService library = fixture.Services.GetRequiredService<LibrarySearchIndexService>();
+        float[] meaning = FakeAiServer.VectorFor($"mayors {person}");
+        await Api.WaitUntilAsync(async () => (await library.SearchPersonProfilesAsync("alderman", meaning, 10, [person])).Count == 1, "the person in Meilisearch");
+
+        Assert.Empty(await library.SearchPersonProfilesAsync("zxqvw", meaning, 10, [person]));
+
+        await library.UpdateEntityVectorAsync(person, meaning);
+        await Api.WaitUntilAsync(async () => (await library.SearchPersonProfilesAsync("zxqvw", meaning, 10, [person])).Count == 1, "the person to match by meaning");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("person")]
+    public async Task OnTheLibraryPage_PersonsAreFoundByMeaning_OnlyWithAnOccupation(string? type)
     {
         HttpClient admin = await fixture.LoginAsAdminAsync();
         string name = Keyword("Braudel");
-        Guid id = await Api.ReadGuidAsync(await admin.PutAsJsonAsync("/persons", new { name = $"Fernand {name}" }));
+        Guid nameOnly = await Api.ReadGuidAsync(await admin.PutAsJsonAsync("/persons", new { name = $"Fernand {name}" }));
+        Guid historian = await Api.ReadGuidAsync(await admin.PutAsJsonAsync("/persons", new { name = $"Paule {name}", occupation = "Historian" }));
         LibrarySearchIndexService library = fixture.Services.GetRequiredService<LibrarySearchIndexService>();
-        LibraryFilterOptions persons = new() { TypeFilter = ["person"] };
+        LibraryFilterOptions? options = type == null ? null : new() { TypeFilter = [type] };
         float[] vector = FakeAiServer.VectorFor(name);
 
-        async Task<bool> FoundAsync(string query, LibraryFilterOptions? options)
-            => (await library.SearchWithScoresAsync(query, options, 1000, vector)).Any(h => h.Id == id);
+        async Task<Guid[]> FindAsync(string query) => (await library.SearchAsync(query, options, 1, 20, vector)).Ids;
 
-        await Api.WaitUntilAsync(() => FoundAsync(name, persons), "the person in Meilisearch");
-        await library.UpdateEntityVectorAsync(id, vector);
-        await Api.WaitUntilAsync(() => FoundAsync("zzz", persons), "the person to be found by meaning");
+        await Api.WaitUntilAsync(async () => (await FindAsync(name)).Length == 2, "both persons to be found by name");
+        await library.UpdateEntityVectorAsync(nameOnly, vector);
+        await library.UpdateEntityVectorAsync(historian, vector);
+        await Api.WaitUntilAsync(async () => (await FindAsync("zxqvw")).Length > 0, "a person to be found by meaning");
 
-        Assert.False(await FoundAsync("zzz", null));
-        Assert.True(await FoundAsync(name, null));
+        Assert.Equal([historian], await FindAsync("zxqvw"));
     }
 
     [Fact]

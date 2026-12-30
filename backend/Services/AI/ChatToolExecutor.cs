@@ -817,9 +817,7 @@ public class ChatToolExecutor(EmbeddingService embeddingService, AttachmentChunk
         List<ExpertRanking.Hit> hits = [.. resources
             .Where(r => r.Score >= RelevanceThreshold)
             .Select(r => new ExpertRanking.Hit(r.Item.Id, r.Item.Name, r.Score, r.Item.PublicationDate))];
-        Dictionary<Guid, (string Name, float Score)> profileMatches = profiles
-            .Where(p => p.Score >= RelevanceThreshold)
-            .ToDictionary(p => p.Person.Id, p => (p.Person.Name, p.Score));
+        Dictionary<Guid, (string Name, float Score)> profileMatches = profiles.ToDictionary(p => p.Person.Id, p => (p.Person.Name, p.Score));
 
         string where = onlyIds != null ? "this project" : projectItems != null ? "this project and the rest of the library" : "the library";
         if (hits.Count == 0 && profileMatches.Count == 0)

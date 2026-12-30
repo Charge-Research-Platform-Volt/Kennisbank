@@ -117,13 +117,13 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
 
     /// <summary>
     /// Searches the whole library: passages by keyword and by meaning, and persons and organisations by keyword. By
-    /// meaning, any name looks a bit like any question, so they only take part in that when the type filter asks for them
+    /// meaning, they only take part when the type filter asks for them, and only with an occupation or description
     /// </summary>
     public async Task<List<ChunkSearchResult>> SearchAsync(string query, float[] queryEmbedding, int limit, Guid[]? onlyIds = null, string? typeFilter = null, Guid[]? excludeIds = null, int chunksPerParent = 3, bool crop = true)
     {
         double[] vector = Array.ConvertAll(queryEmbedding, v => (double)v);
         string? type = typeFilter is "resource" or "person" or "organisation" ? typeFilter : null;
-        double semanticRatio = type is null or "resource" ? SearchTuning.GetPassageSemanticRatio(query) : SearchTuning.GetSemanticRatio(query);
+        double semanticRatio = SearchTuning.GetPassageSemanticRatio(query);
 
         List<FederatedQuery> queries = [];
 
@@ -139,7 +139,7 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
         {
             string? filter = BuildFilter("id", onlyIds, excludeIds, type == null ? null : $"type = \"{type}\"");
             queries.Add(BuildPart(LibrarySearchIndexService.EntitiesIndex, query, filter, 1 - semanticRatio, null, crop));
-            if (type != null) queries.Add(BuildPart(LibrarySearchIndexService.EntitiesIndex, query, filter, semanticRatio, vector, crop));
+            if (type != null) queries.Add(BuildPart(LibrarySearchIndexService.EntitiesIndex, query, LibrarySearchIndexService.WithProfile(filter), semanticRatio, vector, crop, SearchTuning.ProfileThreshold));
         }
 
         // Each resource once, with its best passage. Persons and organisations have no parentId and are all kept
@@ -183,7 +183,7 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
         return resourceIds.Zip(results).ToDictionary(x => x.First, x => x.Second);
     }
 
-    private static FederatedQuery BuildPart(string index, string query, string? filter, double weight, double[]? vector, bool crop)
+    private static FederatedQuery BuildPart(string index, string query, string? filter, double weight, double[]? vector, bool crop, double? threshold = null)
         => new()
         {
             IndexUid = index,
@@ -192,6 +192,7 @@ public class ChunkSearchIndexService(MeilisearchClient client, FederatedSearchCl
             Vector = vector,
             Hybrid = vector == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = 1 },
             FederationOptions = new FederationWeight(weight),
+            RankingScoreThreshold = threshold,
             // Cropped, highlighted snippets are for the search page. The chat needs the whole passage
             AttributesToCrop = crop ? CropFields : null,
             CropLength = crop ? CropLength : null,

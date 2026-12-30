@@ -15,7 +15,8 @@ public class PassageDistributionTests(KennisbankFixture fixture)
     [InlineData("chunks")]
     [InlineData("attachment-chunks")]
     [InlineData("project-doc-chunks")]
-    public async Task EveryIndexWithPassages_SpreadsItsScoresByMeaning(string index)
+    [InlineData("entities")]
+    public async Task EveryIndexWithPassagesOrPersons_SpreadsItsScoresByMeaning(string index)
     {
         MeilisearchClient client = fixture.Services.GetRequiredService<MeilisearchClient>();
 
