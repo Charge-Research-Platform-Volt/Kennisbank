@@ -117,6 +117,27 @@ public class ContentSearchTests(KennisbankFixture fixture)
     }
 
     [Fact]
+    public async Task OnTheLibraryPage_PersonsOnlyMixWithDocumentsWhenTheirWordsMatch()
+    {
+        HttpClient admin = await fixture.LoginAsAdminAsync();
+        string name = Keyword("Braudel");
+        Guid id = await Api.ReadGuidAsync(await admin.PutAsJsonAsync("/persons", new { name = $"Fernand {name}" }));
+        LibrarySearchIndexService library = fixture.Services.GetRequiredService<LibrarySearchIndexService>();
+        LibraryFilterOptions persons = new() { TypeFilter = ["person"] };
+        float[] vector = FakeAiServer.VectorFor(name);
+
+        async Task<bool> FoundAsync(string query, LibraryFilterOptions? options)
+            => (await library.SearchWithScoresAsync(query, options, 1000, vector)).Any(h => h.Id == id);
+
+        await Api.WaitUntilAsync(() => FoundAsync(name, persons), "the person in Meilisearch");
+        await library.UpdateEntityVectorAsync(id, vector);
+        await Api.WaitUntilAsync(() => FoundAsync("zzz", persons), "the person to be found by meaning");
+
+        Assert.False(await FoundAsync("zzz", null));
+        Assert.True(await FoundAsync(name, null));
+    }
+
+    [Fact]
     public async Task AnotherSpellingOfAName_IsFoundByItsRarestWord()
     {
         HttpClient admin = await fixture.LoginAsAdminAsync();

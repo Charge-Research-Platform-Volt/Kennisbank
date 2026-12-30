@@ -237,9 +237,11 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
 
             return (single.Hits, single.EstimatedTotalHits);
         }
-
-        FederatedSearchResult<LibraryHit> merged = await federatedSearchClient.SearchAsync<LibraryHit>(
-            targets.Select(t => new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, Vector = vector, Hybrid = hybrid }), offset, limit);
+        
+        // By meaning, any name looks a bit like any query, so among documents persons and organisations only count by their words
+        FederatedSearchResult<LibraryHit> merged = await federatedSearchClient.SearchAsync<LibraryHit>(targets.Select(t => t.Index == EntitiesIndex
+            ? new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, MatchingStrategy = "frequency" }
+            : new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, Vector = vector, Hybrid = hybrid }), offset, limit);
 
         return (merged.Hits, merged.EstimatedTotalHits);
     }

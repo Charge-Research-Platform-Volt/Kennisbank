@@ -48,6 +48,7 @@ public class FederatedQuery
     public required string IndexUid { get; set; }
     public required string Q { get; set; }
     public string? Filter { get; set; }
+    public string? MatchingStrategy { get; set; }
     public double[]? Vector { get; set; }
     public HybridSearch? Hybrid { get; set; }
     public string[]? AttributesToCrop { get; set; }
