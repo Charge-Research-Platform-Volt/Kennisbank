@@ -74,6 +74,48 @@ public class SearchTests(KennisbankFixture fixture)
     }
 
     [Fact]
+    public async Task LibrarySearch_LeavesOutUnrelatedDocuments_AndCountsExactly()
+    {
+        HttpClient admin = await fixture.LoginAsAdminAsync();
+        Guid typeId = await admin.CreateResourceTypeAsync();
+        string keyword = "stuwmeer" + Guid.NewGuid().ToString("N")[..8];
+        Guid unrelated = await admin.CreateResourceAsync(typeId, "Annual report on bicycle lanes");
+        Guid[] related = [
+            await admin.CreateResourceAsync(typeId, $"First study on {keyword}"),
+            await admin.CreateResourceAsync(typeId, $"Second study on {keyword}"),
+            await admin.CreateResourceAsync(typeId, $"Third study on {keyword}")
+        ];
+        foreach (Guid id in related.Append(unrelated)) await fixture.WaitForEmbeddingAsync(id);
+
+        Task<LibraryResult> PageAsync(int page) => admin.BrowseLibraryAsync(new { page, pageSize = 2, search = keyword });
+        await Api.WaitUntilAsync(async () => (await PageAsync(1)).TotalCount == 3, "the three studies to be found, and nothing else");
+
+        LibraryResult first = await PageAsync(1), second = await PageAsync(2);
+        Assert.Equal(related.Order(), first.Items.Concat(second.Items).Select(i => i.Id).Order());
+        Assert.Equal(3, second.TotalCount);
+        Assert.Equal(3, first.TypeCounts["resource"]);
+    }
+
+    [Fact]
+    public async Task LibrarySearch_FindsADocumentByItsMeaning_WithoutAnyOfItsWords()
+    {
+        HttpClient admin = await fixture.LoginAsAdminAsync();
+        Guid resourceId = await admin.CreateResourceAsync(await admin.CreateResourceTypeAsync(), "Drawing citizens by lot");
+        await fixture.WaitForEmbeddingAsync(resourceId);
+
+        using IServiceScope scope = fixture.Services.CreateScope();
+        LibrarySearchIndexService search = scope.ServiceProvider.GetRequiredService<LibrarySearchIndexService>();
+        float[] meaning = FakeAiServer.VectorFor($"sortition {Guid.NewGuid()}");
+        await search.UpdateResourceVectorAsync(resourceId, meaning);
+
+        await Api.WaitUntilAsync(async () => (await search.SearchAsync("zxqvw", null, 1, 20, meaning)).Ids is [Guid id] && id == resourceId, "only the document with that meaning");
+
+        var (ids, totalCount) = await search.SearchAsync("zxqvw", null, 1, 20, FakeAiServer.VectorFor("something else"));
+        Assert.Empty(ids);
+        Assert.Equal(0, totalCount);
+    }
+
+    [Fact]
     public async Task Document_IsFoundByAHeadingInItsText()
     {
         HttpClient admin = await fixture.LoginAsAdminAsync();

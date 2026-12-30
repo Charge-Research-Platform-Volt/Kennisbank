@@ -28,6 +28,13 @@ public static class SearchTuning
         _ => 0.7
     };
 
+    /// <summary>
+    /// When a document is in a library search: its words match well enough, or its meaning is close enough. By meaning,
+    /// every document looks a bit like any search, so without a limit all of them are found. Lower shows more
+    /// </summary>
+    public const double LibraryWordsThreshold = 0.5;
+    public const double LibraryMeaningThreshold = 0.66;
+
     /// <summary>How much alike two resources have to be to be offered as similar. Every resource in the test library kept at least one</summary>
     public const float SimilarResourceThreshold = 0.5f;
 

@@ -19,6 +19,9 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
 
     private static readonly string[] EntityTypes = ["person", "organisation"];
 
+    // Without a full match, a name keeps its rarest words, so "Chris P. Bacon" finds the other Bacons, not every Chris
+    private const string NameMatching = "frequency";
+
     public async Task EnsureIndexConfiguredAsync()
     {
         await Task.WhenAll(
@@ -201,49 +204,80 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
 
     public async Task<(Guid[] Ids, int TotalCount)> SearchAsync(string query, LibraryFilterOptions? filterOptions, int page, int pageSize, float[]? queryEmbedding = null)
     {
-        var (hits, totalCount) = await SearchIndexesAsync(query, filterOptions, (page - 1) * pageSize, pageSize, queryEmbedding);
+        var (hits, totalCount) = await SearchIndexesAsync(query, filterOptions, page, pageSize, queryEmbedding);
         return ([.. hits.Select(h => Guid.Parse(h.Id))], totalCount);
     }
 
     public async Task<List<(Guid Id, string Type, float Score)>> SearchWithScoresAsync(string query, LibraryFilterOptions? filterOptions, int limit, float[]? queryEmbedding = null)
     {
-        var (hits, _) = await SearchIndexesAsync(query, filterOptions, 0, limit, queryEmbedding);
+        var (hits, _) = await SearchIndexesAsync(query, filterOptions, 1, limit, queryEmbedding);
         return [.. hits.Select(h => (Guid.Parse(h.Id), h.Type, (float)(h.RankingScore ?? 0)))];
     }
 
-    /// <summary>
-    /// Searches the indexes that hold the wanted types. When that's both, Meilisearch merges them into one ranked list
-    /// </summary>
-    private async Task<(IReadOnlyCollection<LibraryHit> Hits, int TotalCount)> SearchIndexesAsync(string query, LibraryFilterOptions? filterOptions, int offset, int limit, float[]? queryEmbedding)
+    private async Task<(IReadOnlyCollection<LibraryHit> Hits, int TotalCount)> SearchIndexesAsync(string query, LibraryFilterOptions? filterOptions, int page, int pageSize, float[]? queryEmbedding)
     {
         List<(string Index, string? Filter)> targets = GetTargets(filterOptions);
 
-        double[]? vector = queryEmbedding == null ? null : Array.ConvertAll(queryEmbedding, v => (double)v);
-        HybridSearch? hybrid = queryEmbedding == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) };
-
-        if (targets.Count == 1)
+        // Only persons and/or organisations: those are also searched by meaning
+        if (targets is [(EntitiesIndex, var entityFilter)])
         {
-            var single = (SearchResult<LibraryHit>)await client.Index(targets[0].Index).SearchAsync<LibraryHit>(query, new SearchQuery
+            var entities = (SearchResult<LibraryHit>)await client.Index(EntitiesIndex).SearchAsync<LibraryHit>(query, new SearchQuery
             {
-                Filter = targets[0].Filter,
-                Vector = vector,
-                Hybrid = hybrid,
-                // Without a full match, a name keeps its rarest words, so "Chris P. Bacon" finds the other Bacons, not every Chris
-                MatchingStrategy = targets[0].Index == EntitiesIndex ? "frequency" : null,
+                Filter = entityFilter,
+                Vector = queryEmbedding == null ? null : Array.ConvertAll(queryEmbedding, v => (double)v),
+                Hybrid = queryEmbedding == null ? null : new HybridSearch { Embedder = "default", SemanticRatio = SearchTuning.GetSemanticRatio(query) },
+                MatchingStrategy = NameMatching,
                 ShowRankingScore = true,
-                Offset = offset,
-                Limit = limit
+                Offset = (page - 1) * pageSize,
+                Limit = pageSize
             });
 
-            return (single.Hits, single.EstimatedTotalHits);
+            return (entities.Hits, entities.EstimatedTotalHits);
         }
-        
-        // By meaning, any name looks a bit like any query, so among documents persons and organisations only count by their words
-        FederatedSearchResult<LibraryHit> merged = await federatedSearchClient.SearchAsync<LibraryHit>(targets.Select(t => t.Index == EntitiesIndex
-            ? new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, MatchingStrategy = "frequency" }
-            : new FederatedQuery { IndexUid = t.Index, Q = query, Filter = t.Filter, Vector = vector, Hybrid = hybrid }), offset, limit);
 
-        return (merged.Hits, merged.EstimatedTotalHits);
+        FederatedSearchResult<LibraryHit> found = await federatedSearchClient.SearchPageAsync<LibraryHit>(BuildParts(query, targets, queryEmbedding), page, pageSize);
+        return (found.Hits, found.TotalHits);
+    }
+
+    /// <summary>
+    /// The searches that Meilisearch merges into one ranked list: documents by keyword and by meaning, each only when it
+    /// matches well enough, and persons and organisations by keyword. By meaning, any name looks a bit like any query
+    /// </summary>
+    private static List<FederatedQuery> BuildParts(string query, List<(string Index, string? Filter)> targets, float[]? queryEmbedding)
+    {
+        double semanticRatio = SearchTuning.GetSemanticRatio(query);
+        List<FederatedQuery> parts = [];
+
+        foreach ((string index, string? filter) in targets)
+        {
+            bool documents = index == DocumentsIndex;
+
+            parts.Add(new()
+            {
+                IndexUid = index,
+                Q = query,
+                Filter = filter,
+                MatchingStrategy = documents ? null : NameMatching,
+                RankingScoreThreshold = documents ? SearchTuning.LibraryWordsThreshold : null,
+                FederationOptions = new FederationWeight(1 - semanticRatio)
+            });
+
+            if (documents && queryEmbedding != null)
+            {
+                parts.Add(new()
+                {
+                    IndexUid = index,
+                    Q = query,
+                    Filter = filter,
+                    Vector = Array.ConvertAll(queryEmbedding, v => (double)v),
+                    Hybrid = new HybridSearch { Embedder = "default", SemanticRatio = 1 },
+                    RankingScoreThreshold = SearchTuning.LibraryMeaningThreshold,
+                    FederationOptions = new FederationWeight(semanticRatio)
+                });
+            }
+        }
+
+        return parts;
     }
 
     /// <summary>
@@ -268,29 +302,17 @@ public class LibrarySearchIndexService(MeilisearchClient client, FederatedSearch
         return [.. result.Hits.Select(h => (Guid.Parse(h.Id), (float)(h.RankingScore ?? 0)))];
     }
 
-    /// <summary>How many items of each type match, whatever types are selected</summary>
-    public async Task<Dictionary<string, int>> GetTypeFacetsAsync(string query, LibraryFilterOptions? filterOptions)
+    /// <summary>How many items of each type a search over all types finds, whatever types are selected</summary>
+    public async Task<Dictionary<string, int>> GetTypeFacetsAsync(string query, LibraryFilterOptions? filterOptions, float[]? queryEmbedding = null)
     {
-        var counts = await Task.WhenAll(
-            CountTypesAsync(DocumentsIndex, query, BuildDocumentFilter(filterOptions)),
-            CountTypesAsync(EntitiesIndex, query, null)
-        );
+        List<(string Index, string? Filter)> targets = [(DocumentsIndex, BuildDocumentFilter(filterOptions)), (EntitiesIndex, null)];
 
-        return counts.SelectMany(c => c).ToDictionary(kv => kv.Key, kv => kv.Value);
-    }
+        FederatedSearchResult<LibraryHit> found = await federatedSearchClient.SearchPageAsync<LibraryHit>(BuildParts(query, targets, queryEmbedding), 1, 1,
+            facetsByIndex: targets.ToDictionary(t => t.Index, _ => new[] { "type" }));
 
-    private async Task<IReadOnlyDictionary<string, int>> CountTypesAsync(string indexName, string query, string? filter)
-    {
-        var result = (SearchResult<LibraryHit>)await client.Index(indexName).SearchAsync<LibraryHit>(query, new SearchQuery
-        {
-            Filter = filter,
-            Facets = ["type"],
-            Limit = 0
-        });
-
-        return result.FacetDistribution != null && result.FacetDistribution.TryGetValue("type", out var distribution)
-            ? distribution
-            : new Dictionary<string, int>();
+        return found.FacetsByIndex.Values
+            .SelectMany(f => f.Distribution.GetValueOrDefault("type") ?? [])
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
     }
 
     /// <summary>The indexes to search for the wanted types, each with its own filter. No (known) types means everything</summary>

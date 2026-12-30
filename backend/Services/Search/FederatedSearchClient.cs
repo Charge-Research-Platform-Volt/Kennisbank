@@ -25,6 +25,13 @@ public class FederatedSearchClient
     public Task<FederatedSearchResult<T>> SearchAsync<T>(IEnumerable<FederatedQuery> queries, int offset, int limit, string? distinct = null)
         => PostAsync<FederatedSearchResult<T>>(new { federation = new { offset, limit, distinct }, queries });
 
+    /// <summary>
+    /// One page of several queries merged into one ranked list, with the exact number of hits, and how many there are per
+    /// value of the facets asked for (index -> fields)
+    /// </summary>
+    public Task<FederatedSearchResult<T>> SearchPageAsync<T>(IEnumerable<FederatedQuery> queries, int page, int hitsPerPage, Dictionary<string, string[]>? facetsByIndex = null)
+        => PostAsync<FederatedSearchResult<T>>(new { federation = new { page, hitsPerPage, facetsByIndex }, queries });
+
     /// <summary>Several queries in one request, each with its own list of results, in the same order</summary>
     public async Task<List<List<T>>> SearchEachAsync<T>(IEnumerable<SearchQuery> queries)
         => [.. (await PostAsync<MultiSearchResponse<T>>(new { queries })).Results.Select(r => r.Hits)];
@@ -57,6 +64,8 @@ public class FederatedQuery
     public string? HighlightPreTag { get; set; }
     public string? HighlightPostTag { get; set; }
     public FederationWeight? FederationOptions { get; set; }
+    /// <summary>Leaves out hits that score lower, before the weight is applied</summary>
+    public double? RankingScoreThreshold { get; set; }
     public bool ShowRankingScore { get; set; } = true;
 }
 
@@ -66,5 +75,11 @@ public record FederationWeight(double Weight);
 public class FederatedSearchResult<T>
 {
     public List<T> Hits { get; set; } = [];
-    public int EstimatedTotalHits { get; set; }
+    /// <summary>The exact number of hits, only for a search by page</summary>
+    public int TotalHits { get; set; }
+    /// <summary>Per index, when facets were asked for</summary>
+    public Dictionary<string, FederatedFacets> FacetsByIndex { get; set; } = [];
 }
+
+/// <summary>Per field, how many hits have each value</summary>
+public record FederatedFacets(Dictionary<string, Dictionary<string, int>> Distribution);
