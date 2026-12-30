@@ -19,7 +19,7 @@ public class ChatOrchestrationService(MistralHttpClient mistralClient, ChatServi
     // context too large for the request) and send it to a final round without tools, so it still ends with an answer.
     // Placeholders until calibration; history plus this growth must stay well inside the model's context window
     private const int MaxToolCallsPerTurn = 50;
-    private const int MaxTurnGrowthTokens = 150_000;
+    private const int MaxTurnGrowthTokens = 300_000;
     private const int MaxHistoryTokens = 80_000;
     private const int MaxSummaryTokens = 2000;
     private const int MessagesKeptUncompacted = 10;
