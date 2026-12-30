@@ -61,23 +61,28 @@ public static class DocumentReader
     /// The whole text with a [p. N] marker where each page starts, for a document that goes into the conversation in
     /// full: the model can then cite pages the same way as from a read. Text without pages comes back unchanged.
     /// </summary>
-    public static string WithPageMarkers(string text, int[]? pageStarts)
+    public static string WithPageMarkers(string text, int[]? pageStarts) => WithPageMarkers(text, pageStarts, 0, text.Length);
+
+    /// <summary>
+    /// The same for a slice of the text: <c>text[start..end]</c>
+    /// </summary>
+    public static string WithPageMarkers(string text, int[]? pageStarts, int start, int end)
     {
-        if (pageStarts is not { Length: > 0}) return text;
+        if (pageStarts is not { Length: > 0}) return text[start..end];
 
         StringBuilder sb = new();
-        if (pageStarts[0] > 0) sb.AppendLine(text[..pageStarts[0]].Trim()).AppendLine();
+        if (pageStarts[0] > start) sb.AppendLine(text[start..Math.Min(pageStarts[0], end)].Trim()).AppendLine();
 
         for (int page = 1; page <= pageStarts.Length; page++)
         {
-            int start = pageStarts[page - 1];
-            int end = PageEnd(pageStarts, page, text.Length);
+            int from = Math.Max(pageStarts[page - 1], start);
+            int to = Math.Min(PageEnd(pageStarts, page, text.Length), end);
 
-            // Pages without text start where the next one does
-            if (end <= start) continue;
+            // Outside the slice, or a page without text: that starts where the next one does
+            if (to <= from) continue;
 
             sb.AppendLine($"[p. {page}]");
-            sb.AppendLine(text[start..end].Trim());
+            sb.AppendLine(text[from..to].Trim());
             sb.AppendLine();
         }
 

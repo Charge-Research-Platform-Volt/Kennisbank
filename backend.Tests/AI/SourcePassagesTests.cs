@@ -117,7 +117,9 @@ public class SourcePassagesTests
     {
         string passage = Assert.Single(SourcePassages.Build([ChunkOf(19), ChunkOf(20)], Text(Body, pageStarts: [0, 1000, 2000]), contextChars: 0));
 
-        Assert.StartsWith("(pp. 2-3)\n", passage);
+        Assert.StartsWith("(pp. 2-3)\n[p. 2]\n", passage);
+        // Each page's own text comes after its marker
+        Assert.Equal(Body[2000..].TrimStart()[..20], passage[(passage.IndexOf("[p. 3]", StringComparison.Ordinal) + 6)..].TrimStart()[..20]);
     }
 
     [Fact]

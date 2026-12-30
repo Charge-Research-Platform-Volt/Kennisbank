@@ -125,11 +125,15 @@ public static class SourcePassages
         while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
 
         List<string> location = [];
+        string passage = text[start..end];
 
         if (ResourceText.PageAt(pageStarts, start) is int firstPage)
         {
             int lastPage = ResourceText.PageAt(pageStarts, end - 1) ?? firstPage;
             location.Add(lastPage > firstPage ? $"pp. {firstPage}-{lastPage}" : $"p. {firstPage}");
+
+            // Mark where each page starts, so the chat can cite the exact page instead of the whole range
+            if (lastPage > firstPage) passage = DocumentReader.WithPageMarkers(text, pageStarts, start, end);
         }
         else
         {
@@ -144,7 +148,6 @@ public static class SourcePassages
         if (section.Heading != null && section.Position < start)
             location.Add($"section \"{section.Heading}\"");
 
-        string passage = text[start..end];
         return location.Count > 0 ? $"({string.Join(", ", location)})\n{passage}" : passage;
     }
 }
